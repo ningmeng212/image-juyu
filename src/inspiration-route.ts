@@ -2,14 +2,12 @@
 import { createHash } from 'node:crypto'
 import { mkdir, readdir, readFile, stat, unlink, writeFile } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { dirname, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { join } from 'node:path'
 import { resolveDshHome } from './dsh-home.js'
 import {
   BUNDLED_INSPIRATION_CATALOG,
   HANDDRAW_SOURCE_ID,
   HANDDRAW_SOURCE_VERSION,
-  COMMUNITY_SOURCE_ID,
   INSPIRATION_SOURCE_ID,
   INSPIRATION_SOURCE_IMAGE_MIRROR,
   INSPIRATION_SOURCE_VERSION,
@@ -168,8 +166,7 @@ export function createInspirationRoute(deps: InspirationRouteDeps = {}) {
         const refreshed = await fetchSnapshot(getRequest())
         // Only the awesome-gpt-image-2 source is refreshable at runtime; the
         // handraw-style source is pinned to the bundled snapshot.
-        const pinned = BUNDLED_INSPIRATION_CATALOG.sources.filter(source =>
-          source.id === HANDDRAW_SOURCE_ID || source.id === COMMUNITY_SOURCE_ID)
+        const pinned = BUNDLED_INSPIRATION_CATALOG.sources.filter(source => source.id === HANDDRAW_SOURCE_ID)
         activeCatalog = { schemaVersion: 1, sources: [...refreshed.sources, ...pinned] }
         return json(res, 200, publicInspirationCatalog(await currentCatalog()))
       } catch (error) {
@@ -197,7 +194,7 @@ export function createInspirationRoute(deps: InspirationRouteDeps = {}) {
     if (req.method !== 'GET' || match === null) return jsonError(res, 404, 'not-found')
     const [, sourceId, caseId] = match
     if (sourceId === undefined || caseId === undefined) return jsonError(res, 404, 'source-not-found')
-    const builtinSource = [INSPIRATION_SOURCE_ID, HANDDRAW_SOURCE_ID, COMMUNITY_SOURCE_ID].includes(sourceId)
+    const builtinSource = [INSPIRATION_SOURCE_ID, HANDDRAW_SOURCE_ID].includes(sourceId)
     const subscriptionSource = !builtinSource && SUBSCRIPTION_ID_PATTERN.test(sourceId)
     if (!builtinSource && !subscriptionSource) return jsonError(res, 404, 'source-not-found')
     const imageCatalog = await currentCatalog()
@@ -216,9 +213,7 @@ export function createInspirationRoute(deps: InspirationRouteDeps = {}) {
     const source = imageCatalog.sources.find(candidate => candidate.id === sourceId)
     const cacheKey = `${sourceId}_${source?.version.slice(0, 12) ?? ''}_${caseId}`
     let result
-    if (sourceId === COMMUNITY_SOURCE_ID) {
-      result = await serveLocalImage(req, res, cacheKey, item.imagePath)
-    } else if (subscriptionSource) {
+    if (subscriptionSource) {
       // Subscription image paths are absolute http(s) URLs validated at parse time.
       result = await serveRemoteImage(req, res, getRequest(), cacheKey, [item.imagePath])
     } else {
@@ -228,57 +223,6 @@ export function createInspirationRoute(deps: InspirationRouteDeps = {}) {
     const failure = (result as { failure?: string }).failure
     jsonError(res, 502, failure === undefined ? 'source-image-unavailable' : `source-image-unavailable: ${failure}`)
   }
-}
-
-/**
- * Serve one community-source image from disk. The images ship inside the
- * plugin package (`lib/inspiration/images/` next to the bundle), and users
- * can drop their own files into `~/.dsh/plugins/dsh-image-gen/images/`
- * without rebuilding. The browser still only supplies a `(sourceId, caseId)`
- * pair: the catalog resolves it to a fixed `/images/<file>` path, which is
- * validated here against traversal before any filesystem access. Falls back
- * to an inline SVG placeholder when no file exists for the case.
- */
-async function serveLocalImage(
-  req: IncomingMessage,
-  res: ServerResponse,
-  _cacheKey: string,
-  imagePath: string,
-): Promise<{ served: true } | { served: false; failure?: string }> {
-  const match = /^\/images\/([a-zA-Z0-9][a-zA-Z0-9._-]*\.(?:png|jpe?g|webp))$/i.exec(imagePath)
-  if (match === null) return { served: false, failure: 'invalid-local-path' }
-  const fileName = match[1]!
-  const mimeType = EXT_TO_MIME[`.${fileName.split('.').pop()!.toLowerCase()}`]
-  if (mimeType === undefined) return { served: false, failure: 'unsupported-local-type' }
-  for (const root of localImageRoots()) {
-    try {
-      const info = await stat(join(root, fileName))
-      if (!info.isFile() || info.size === 0 || info.size > MAX_IMAGE_BYTES) continue
-      const data = await readFile(join(root, fileName))
-      if (data.byteLength === 0) continue
-      sendImage(req, res, 200, new Uint8Array(data.buffer, data.byteOffset, data.byteLength), mimeType)
-      return { served: true }
-    } catch { /* try the next root */ }
-  }
-  // No file on disk: keep the gallery usable with a keyed placeholder.
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300" viewBox="0 0 400 300"><rect width="400" height="300" fill="#f3f4f6"/><text x="200" y="150" font-family="sans-serif" font-size="16" fill="#6b7280" text-anchor="middle" dominant-baseline="middle">Community image: ${escapeHtml(fileName)}</text></svg>`
-  const data = new TextEncoder().encode(svg)
-  sendImage(req, res, 200, data, 'image/svg+xml')
-  return { served: true }
-}
-
-/** Bundled images next to the server bundle first, then the user drop-in dir. */
-function localImageRoots(): string[] {
-  const roots: string[] = []
-  try {
-    roots.push(join(dirname(fileURLToPath(import.meta.url)), 'inspiration', 'images'))
-  } catch { /* import.meta unavailable in this output format */ }
-  roots.push(join(resolveDshHome(), 'plugins', 'dsh-image-gen', 'images'))
-  return roots
-}
-
-function escapeHtml(value: string): string {
-  return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
 }
 
 async function serveRemoteImage(

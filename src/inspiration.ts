@@ -7,7 +7,6 @@
  */
 import rawCases from './inspiration/data/awesome-gpt-image-2.json' with { type: 'json' }
 import rawHanddrawCases from './inspiration/data/handraw-style.json' with { type: 'json' }
-import rawCommunityCases from './inspiration/data/community-prompts.json' with { type: 'json' }
 
 export const INSPIRATION_SOURCE_ID = 'awesome-gpt-image-2'
 export const INSPIRATION_SOURCE_VERSION = 'c7d293963b21c60bf338003915438cc5c39dd3ca'
@@ -28,11 +27,6 @@ export const HANDDRAW_SOURCE_REPOSITORY = 'https://github.com/yang0/handraw-styl
  * whenever the source's images change.
  */
 export const HANDDRAW_IMAGE_REVISION = '3'
-
-export const COMMUNITY_SOURCE_ID = 'community-prompts'
-export const COMMUNITY_SOURCE_VERSION = '1.0.0'
-export const COMMUNITY_SOURCE_UPDATED_AT = '2026-12-24T00:00:00+08:00'
-export const COMMUNITY_SOURCE_REPOSITORY = 'https://github.com/shanliuling/dsh-image-gen-community'
 
 export interface InspirationCase {
   id: string
@@ -233,13 +227,6 @@ export const BUNDLED_INSPIRATION_CATALOG: ResolvedInspirationCatalog = {
       version: HANDDRAW_SOURCE_VERSION,
       updatedAt: HANDDRAW_SOURCE_UPDATED_AT,
       imageRevision: HANDDRAW_IMAGE_REVISION,
-    }),
-    parseInspirationSource(rawCommunityCases, {
-      id: COMMUNITY_SOURCE_ID,
-      label: '社区示例提示词',
-      repository: COMMUNITY_SOURCE_REPOSITORY,
-      version: COMMUNITY_SOURCE_VERSION,
-      updatedAt: COMMUNITY_SOURCE_UPDATED_AT,
     }),
   ],
 }

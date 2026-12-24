@@ -1514,7 +1514,7 @@ export function resolveActiveCatalog(bundled?: InspirationCatalog, cached?: Insp
   }
 
   // 2. 只有 awesome-gpt-image-2 可在运行时刷新，因此只有它可能比 bundled 新。
-  // 其余源（handraw-style、community-prompts 等）随插件包发布：缓存里可能缺少
+  // 其余源（handraw-style 等）随插件包发布：缓存里可能缺少
   // 新版本新增的源，或留着旧快照，所以一律以 bundled 为准。
   const bundledTime = bundledSource.updatedAt ? Date.parse(bundledSource.updatedAt) : NaN
   const cachedTime = cachedSource.updatedAt ? Date.parse(cachedSource.updatedAt) : NaN

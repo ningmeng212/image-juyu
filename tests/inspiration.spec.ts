@@ -74,24 +74,10 @@ describe('inspiration HTTP route', () => {
     const catalog = await fetch(`${url}/catalog`, { headers: { origin: url } })
     expect(catalog.status).toBe(200)
     const sources = (await catalog.json() as { sources: { id: string; cases: unknown[] }[] }).sources
-    expect(sources.map(source => source.id)).toEqual(['awesome-gpt-image-2', 'handraw-style', 'community-prompts'])
+    expect(sources.map(source => source.id)).toEqual(['awesome-gpt-image-2', 'handraw-style'])
     expect(sources[1]!.cases.length).toBeGreaterThan(0)
-    expect(sources[2]!.cases.length).toBeGreaterThan(0)
     const blocked = await fetch(`${url}/image/not-an-allowed-source/1`, { headers: { origin: url } })
     expect(blocked.status).toBe(404)
-    expect(upstream).not.toHaveBeenCalled()
-  })
-
-  it('serves community cases from local disk without any upstream fetch', async () => {
-    const upstream = vi.fn<typeof fetch>()
-    const url = await start(upstream)
-    const response = await fetch(`${url}/image/community-prompts/community-001`, { headers: { origin: url } })
-    expect(response.status).toBe(200)
-    expect(response.headers.get('content-type')).toContain('image/')
-    expect(upstream).not.toHaveBeenCalled()
-    // traversal attempts never reach the filesystem
-    const evil = await fetch(`${url}/image/community-prompts/..%2Fpackage`, { headers: { origin: url } })
-    expect(evil.status).toBe(404)
     expect(upstream).not.toHaveBeenCalled()
   })
 
@@ -325,22 +311,19 @@ describe('resolveActiveCatalog cache arbitration', () => {
   })
 
   it('keeps bundled-only sources when a cached refresh replaces the refreshable source', () => {
-    // 旧版本前端刷新过后保存的缓存只有两个源（无 community-prompts）
+    // 旧版本前端刷新过后保存的缓存只有可刷新的源
     const cached = {
       schemaVersion: 1 as const,
       sources: baseCatalog.sources
-        .filter(source => source.id !== 'community-prompts')
-        .map(source => source.id === 'awesome-gpt-image-2'
-          ? { ...source, version: 'v-refreshed', updatedAt: '2027-01-01T00:00:00Z' }
-          : source),
+        .filter(source => source.id === 'awesome-gpt-image-2')
+        .map(source => ({ ...source, version: 'v-refreshed', updatedAt: '2027-01-01T00:00:00Z' })),
     }
     const result = resolveActiveCatalog(baseCatalog, cached)!
-    expect(result.sources.map(source => source.id)).toEqual(['awesome-gpt-image-2', 'handraw-style', 'community-prompts'])
+    expect(result.sources.map(source => source.id)).toEqual(['awesome-gpt-image-2', 'handraw-style'])
     // 可刷新的源用缓存的更新版本
     expect(result.sources[0]?.version).toBe('v-refreshed')
     // 固定源保留随插件发布的快照
     expect(result.sources[1]).toBe(baseCatalog.sources[1])
-    expect(result.sources[2]).toBe(baseCatalog.sources[2])
   })
 })
 

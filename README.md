@@ -60,8 +60,7 @@
 >
 > 本仓库基于 [shanliuling/dsh-image-gen](https://github.com/shanliuling/dsh-image-gen) v0.14.2（Apache-2.0）二次开发，保留原 LICENSE 与全部版权声明。相对上游新增：
 >
-> - **社区灵感源 `community-prompts`**：内置 10 条示例提示词 + 本地 PNG 图片服务；
-> - **自定义订阅源导入**：灵感库里点「+ 添加订阅源」，填一个 JSON 地址即可作为新源出现，支持刷新/删除，`find_inspiration` 也能搜到；
+> - **自定义订阅源导入**：灵感库里点「+ 添加订阅源」，填一个 JSON 地址即可作为新源出现，支持刷新/删除、批量刷新、导入导出和图片预缓存，`find_inspiration` 也能搜到；
 > - **灵感库筛选/收藏扩展**：精选筛选、按 `--ar` 比例筛选、收藏夹一键导出 `.txt`。
 >
 > 完整变更见 [CHANGES-community.md](CHANGES-community.md)。
