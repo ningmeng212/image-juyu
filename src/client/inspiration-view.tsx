@@ -233,8 +233,11 @@ export const InspirationView: FC<{
   const [lightboxCase, setLightboxCase] = useState<{ sourceId: string; caseId: string; revision: string; title: string; alt: string } | null>(null)
   const [toast, setToast] = useState<{ text: string; isError?: boolean } | null>(null)
   const [referenceBusy, setReferenceBusy] = useState(false)
+  const [pendingJump, setPendingJump] = useState('')
+  const [activeCategory, setActiveCategory] = useState('')
   const toastTimerRef = useRef<number | null>(null)
   const sentinelRef = useRef<HTMLDivElement | null>(null)
+  const listRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
     if (!locale?.subscribe) return
@@ -364,6 +367,8 @@ export const InspirationView: FC<{
     setScene('')
     setOnlyFavorites(false)
     setSelected(null)
+    setPendingJump('')
+    setActiveCategory('')
   }
 
   const useSelectedReference = async () => {
@@ -437,6 +442,45 @@ export const InspirationView: FC<{
       return items !== undefined ? [{ name, items }] : []
     })
   }, [source, visibleCases])
+  const visibleGroupSignature = visibleGroups.map(group => group.name).join('\u0000')
+
+  // 点击导航：清掉单分类下拉（保证目标区可见），等待筛选与虚拟列表补齐后平滑滚动
+  const jumpToCategory = (name: string) => {
+    if (category !== '') setCategory('')
+    setPendingJump(name)
+  }
+
+  useEffect(() => {
+    if (pendingJump === '') return
+    const index = matchingCases.findIndex(item => item.category === pendingJump)
+    if (index < 0) return
+    if (index >= visibleLimit) {
+      setVisibleLimit(index + 60)
+      return
+    }
+    const raf = requestAnimationFrame(() => {
+      document.getElementById(`dsh-ig-cat-${encodeURIComponent(pendingJump)}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+      setPendingJump('')
+    })
+    return () => cancelAnimationFrame(raf)
+  }, [pendingJump, matchingCases, visibleLimit])
+
+  // 滚动监听：当前停留在视口上部的样例区即为导航高亮项
+  useEffect(() => {
+    const root = listRef.current
+    if (root === null) return
+    const headers = Array.from(root.querySelectorAll<HTMLElement>('.dsh-ig-inspiration-group-head'))
+    if (headers.length === 0) return
+    const categoryByTarget = new Map<Element, string>()
+    for (const header of headers) categoryByTarget.set(header, header.dataset.category ?? '')
+    const observer = new IntersectionObserver(entries => {
+      const visible = entries.find(entry => entry.isIntersecting)
+      if (visible !== undefined) setActiveCategory(categoryByTarget.get(visible.target) ?? '')
+    }, { rootMargin: '0px 0px -75% 0px' })
+    for (const header of headers) observer.observe(header)
+    return () => observer.disconnect()
+  }, [visibleGroupSignature])
+
   // 现代感应式无限滚动：滑近底部时自动追加批次
   useEffect(() => {
     const el = sentinelRef.current
@@ -923,6 +967,10 @@ export const InspirationView: FC<{
           <Download size={14} />
           <span>{t('exportFavorites')}</span>
         </button>
+        <select value={category} onChange={event => setCategory(event.target.value)} aria-label={t('allCategories')}>
+          <option value="">{t('allCategories')}</option>
+          {source.categories.map(item => <option key={item} value={item}>{translateTag(item, language)}</option>)}
+        </select>
         <select value={style} onChange={event => setStyle(event.target.value)} aria-label={t('allStyles')}>
           <option value="">{t('allStyles')}</option>
           {source.styles.map(item => <option key={item} value={item}>{translateTag(item, language)}</option>)}
@@ -941,15 +989,18 @@ export const InspirationView: FC<{
       <nav className="dsh-ig-inspiration-catnav" aria-label={t('categoryNav')}>
         <button
           type="button"
-          className={`dsh-ig-inspiration-catnav-chip ${category === '' ? 'is-active' : ''}`}
-          onClick={() => setCategory('')}
+          className={`dsh-ig-inspiration-catnav-chip ${category === '' && activeCategory === '' ? 'is-active' : ''}`}
+          onClick={() => {
+            if (category !== '') setCategory('')
+            listRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+          }}
         >
           <span>{t('allCategories')}</span>
           <em>{matchingCases.length}</em>
         </button>
         {source.categories.map(name => {
           const count = categoryCounts.get(name) ?? 0
-          const isActive = category === name
+          const isActive = category === name || (category === '' && activeCategory === name)
           return (
             <button
               key={name}
@@ -957,7 +1008,7 @@ export const InspirationView: FC<{
               disabled={count === 0}
               aria-current={isActive || undefined}
               className={`dsh-ig-inspiration-catnav-chip ${isActive ? 'is-active' : ''}`}
-              onClick={() => setCategory(prev => (prev === name ? '' : name))}
+              onClick={() => jumpToCategory(name)}
             >
               <span>{translateTag(name, language)}</span>
               <em>{count}</em>
@@ -975,7 +1026,7 @@ export const InspirationView: FC<{
             <div className="dsh-ig-inspiration-empty">{onlyFavorites ? t('noFavorites') : t('noResults')}</div>
           ) : (
             <>
-              <div className="dsh-ig-inspiration-list">
+              <div ref={listRef} className="dsh-ig-inspiration-list">
                 {visibleGroups.map(group => (
                   <section key={group.name} className="dsh-ig-inspiration-group">
                     <h3
