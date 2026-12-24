@@ -53,7 +53,7 @@ const client: UserConfig = {
   },
   outputOptions: {
     entryFileNames: 'client.js',
-    banner: 'window.__ModuleLoader__.load({ id: "dsh-image-gen", factory: (require) => {',
+    banner: 'window.__ModuleLoader__.load({ id: "dsh-image-gen-juyu", factory: (require) => {',
     footer: 'return module.exports; } });',
     intro: 'var module = { exports: {} }; var exports = module.exports;',
   },
