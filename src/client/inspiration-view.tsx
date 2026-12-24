@@ -1102,13 +1102,27 @@ export function resolveActiveCatalog(bundled?: InspirationCatalog, cached?: Insp
     return bundled
   }
 
-  // 2. 有更新时间戳时，取较新的那个（例如发新版插件时 bundled 较新；用户手动刷新成功时 cached 较新）
+  // 2. 只有 awesome-gpt-image-2 可在运行时刷新，因此只有它可能比 bundled 新。
+  // 其余源（handraw-style、community-prompts 等）随插件包发布：缓存里可能缺少
+  // 新版本新增的源，或留着旧快照，所以一律以 bundled 为准。
   const bundledTime = bundledSource.updatedAt ? Date.parse(bundledSource.updatedAt) : NaN
   const cachedTime = cachedSource.updatedAt ? Date.parse(cachedSource.updatedAt) : NaN
+  let cachedIsNewer: boolean
   if (Number.isFinite(bundledTime) && Number.isFinite(cachedTime)) {
-    return cachedTime > bundledTime ? cached : bundled
+    cachedIsNewer = cachedTime > bundledTime
+  } else {
+    // 3. 缺少有效时间戳时：若缓存的案例数更多，说明是用户手动拉取的新快照，保留缓存；否则优先随插件发版的 bundled
+    cachedIsNewer = cachedSource.cases.length > bundledSource.cases.length
   }
+  if (!cachedIsNewer) return bundled
 
-  // 3. 缺少有效时间戳时：若缓存的案例数更多，说明是用户手动拉取的新快照，保留缓存；否则优先随插件发版的 bundled
-  return cachedSource.cases.length > bundledSource.cases.length ? cached : bundled
+  // 用缓存的刷新源替换 bundled 的对应源；固定源保持 bundled 版本；
+  // 缓存里 bundled 未提供的源（例如来自更新版本插件）原样保留。
+  const sources = bundled.sources.map(source => source.id === bundledSource.id ? cachedSource : source)
+  const extra = cached.sources.filter(source => !bundled.sources.some(candidate => candidate.id === source.id))
+  if (extra.length === 0 && sources.length === cached.sources.length
+    && sources.every((source, index) => source === cached.sources[index])) {
+    return cached
+  }
+  return { schemaVersion: 1, sources: [...sources, ...extra] }
 }

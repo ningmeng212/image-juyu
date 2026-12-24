@@ -322,6 +322,25 @@ describe('resolveActiveCatalog cache arbitration', () => {
     expect(resolveActiveCatalog(baseCatalog, undefined)).toBe(baseCatalog)
     expect(resolveActiveCatalog(undefined, undefined)).toBeUndefined()
   })
+
+  it('keeps bundled-only sources when a cached refresh replaces the refreshable source', () => {
+    // 旧版本前端刷新过后保存的缓存只有两个源（无 community-prompts）
+    const cached = {
+      schemaVersion: 1 as const,
+      sources: baseCatalog.sources
+        .filter(source => source.id !== 'community-prompts')
+        .map(source => source.id === 'awesome-gpt-image-2'
+          ? { ...source, version: 'v-refreshed', updatedAt: '2027-01-01T00:00:00Z' }
+          : source),
+    }
+    const result = resolveActiveCatalog(baseCatalog, cached)!
+    expect(result.sources.map(source => source.id)).toEqual(['awesome-gpt-image-2', 'handraw-style', 'community-prompts'])
+    // 可刷新的源用缓存的更新版本
+    expect(result.sources[0]?.version).toBe('v-refreshed')
+    // 固定源保留随插件发布的快照
+    expect(result.sources[1]).toBe(baseCatalog.sources[1])
+    expect(result.sources[2]).toBe(baseCatalog.sources[2])
+  })
 })
 
 describe('searchInspirationCases', () => {
