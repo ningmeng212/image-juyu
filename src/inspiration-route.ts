@@ -29,8 +29,12 @@ import {
 } from './character-reference.js'
 import {
   createSubscription,
+  exportSubscriptions,
+  importSubscriptions,
   listSubscriptions,
+  loadSubscriptionSource,
   loadSubscriptionSources,
+  refreshAllSubscriptions,
   refreshSubscription,
   removeSubscription,
   SUBSCRIPTION_ID_PATTERN,
@@ -39,6 +43,9 @@ import {
 const MAX_INDEX_BYTES = 3 * 1024 * 1024
 const MAX_IMAGE_BYTES = 12 * 1024 * 1024
 const MAX_SUBSCRIPTION_BODY_BYTES = 16 * 1024
+const MAX_SUBSCRIPTION_IMPORT_BODY_BYTES = 128 * 1024
+/** Upper bound on one prefetch call so a huge subscription cannot pin the server. */
+const MAX_PREFETCH_IMAGES = 200
 /** 磁盘缓存上限 200MB，LRU 淘汰最旧文件 */
 const CACHE_MAX_BYTES = 200 * 1024 * 1024
 const REMOTE_API = 'https://api.github.com/repos/freestylefly/awesome-gpt-image-2/commits/main'
@@ -76,6 +83,52 @@ export function createInspirationRoute(deps: InspirationRouteDeps = {}) {
     if (req.method === 'GET' && url.pathname === '/subscriptions') {
       return json(res, 200, { subscriptions: await listSubscriptions() })
     }
+    if (req.method === 'GET' && url.pathname === '/subscriptions/export') {
+      return json(res, 200, await exportSubscriptions())
+    }
+    if (req.method === 'POST' && url.pathname === '/subscriptions/import') {
+      try {
+        const body = JSON.parse(await readSmallBody(req, MAX_SUBSCRIPTION_IMPORT_BODY_BYTES)) as unknown
+        const entries = Array.isArray(body)
+          ? body
+          : (body !== null && typeof body === 'object' && Array.isArray((body as { subscriptions?: unknown }).subscriptions)
+            ? (body as { subscriptions: unknown[] }).subscriptions
+            : undefined)
+        if (entries === undefined) return jsonError(res, 400, 'invalid-import-payload')
+        const result = await importSubscriptions(getRequest(), entries)
+        return json(res, 200, {
+          result,
+          subscriptions: await listSubscriptions(),
+          catalog: publicInspirationCatalog(await currentCatalog()),
+        })
+      } catch (error) {
+        return jsonError(res, 400, message(error, 'subscription-import-failed'))
+      }
+    }
+    if (req.method === 'POST' && url.pathname === '/subscriptions/refresh-all') {
+      const results = await refreshAllSubscriptions(getRequest())
+      for (const result of results) {
+        if (!result.ok) continue
+        const current = (await listSubscriptions()).find(record => record.id === result.id)
+        if (current !== undefined) await pruneSourceImageCache(result.id, current.version.slice(0, 12))
+      }
+      return json(res, 200, {
+        results,
+        subscriptions: await listSubscriptions(),
+        catalog: publicInspirationCatalog(await currentCatalog()),
+      })
+    }
+    const subscriptionPrefetch = /^\/subscriptions\/(sub-[a-z0-9][a-z0-9-]{0,47})\/prefetch$/u.exec(url.pathname)
+    if (req.method === 'POST' && subscriptionPrefetch !== null) {
+      const id = subscriptionPrefetch[1]!
+      try {
+        const result = await prefetchSubscriptionImages(getRequest(), id)
+        return json(res, 200, result)
+      } catch (error) {
+        const code = message(error, 'subscription-prefetch-failed')
+        return jsonError(res, code === 'subscription-not-found' ? 404 : 502, code)
+      }
+    }
     if (req.method === 'POST' && url.pathname === '/subscriptions') {
       try {
         const body = JSON.parse(await readSmallBody(req, MAX_SUBSCRIPTION_BODY_BYTES)) as Record<string, unknown>
@@ -94,6 +147,7 @@ export function createInspirationRoute(deps: InspirationRouteDeps = {}) {
       const id = subscriptionRefresh[1]!
       try {
         const record = await refreshSubscription(getRequest(), id)
+        await pruneSourceImageCache(id, record.version.slice(0, 12))
         return json(res, 200, { subscription: record, catalog: publicInspirationCatalog(await currentCatalog()) })
       } catch (error) {
         const code = message(error, 'subscription-refresh-failed')
@@ -515,4 +569,89 @@ async function clearDiskCache(): Promise<void> {
     const valid = names.filter(name => /\.(jpg|png|webp)$/i.test(name))
     await Promise.all(valid.map(name => unlink(join(dir, name)).catch(() => {})))
   } catch { /* best effort */ }
+}
+
+/**
+ * Drop cached images for one subscription whose version no longer matches the
+ * current snapshot. A refreshed subscription usually keeps the same case IDs
+ * but may serve different image bytes; the version tag in the cache key lets
+ * stale entries be removed without touching other sources.
+ */
+async function pruneSourceImageCache(sourceId: string, keepVersion: string): Promise<void> {
+  try {
+    const dir = await getCacheDir()
+    if (!dir) return
+    const names = await readdir(dir)
+    const prefix = `${sourceId}_`
+    const suffix = `_`
+    const stale = names.filter(name => {
+      if (!name.startsWith(prefix) || !/\.(jpg|png|webp)$/i.test(name)) return false
+      // Cache key shape: `${sourceId}_${version12}_${caseId}.ext`
+      const rest = name.slice(prefix.length)
+      const version = rest.slice(0, rest.indexOf('_') >= 0 ? rest.indexOf('_') : suffix.length)
+      return version.length > 0 && version !== keepVersion
+    })
+    await Promise.all(stale.map(name => unlink(join(dir, name)).catch(() => {})))
+  } catch { /* best effort */ }
+}
+
+/**
+ * Download every image of one subscription into the local disk cache so the
+ * gallery keeps working offline and avoids re-fetching on each scroll. Each
+ * image is fetched through the same response rules as a normal request; a
+ * failure on one image is counted, never thrown, and the call is bounded by
+ * the number of cases so it cannot run away on a huge source.
+ */
+async function prefetchSubscriptionImages(
+  request: typeof fetch,
+  sourceId: string,
+): Promise<{ sourceId: string; total: number; cached: number; failed: number }> {
+  const subscriptions = await listSubscriptions()
+  const record = subscriptions.find(item => item.id === sourceId)
+  if (record === undefined) throw new Error('subscription-not-found')
+  const source = await loadSubscriptionSource(sourceId)
+  if (source === undefined) throw new Error('subscription-not-found')
+  const version = record.version.slice(0, 12)
+  const cases = source.cases.slice(0, MAX_PREFETCH_IMAGES)
+  let cached = 0
+  let failed = 0
+  for (const item of cases) {
+    const cacheKey = `${sourceId}_${version}_${item.id}`
+    if (await readImageCache(cacheKey) !== undefined) {
+      cached += 1
+      continue
+    }
+    try {
+      const imagePath = item.imagePath
+      if (!/^https?:\/\//i.test(imagePath)) {
+        failed += 1
+        continue
+      }
+      const upstream = await request(imagePath, {
+        signal: AbortSignal.timeout(12_000),
+        redirect: 'error',
+        headers: { accept: 'image/avif,image/webp,image/png,image/jpeg' },
+      })
+      if (!upstream.ok) {
+        failed += 1
+        continue
+      }
+      const type = upstream.headers.get('content-type')?.toLowerCase().split(';')[0] ?? ''
+      if (!['image/jpeg', 'image/png', 'image/webp'].includes(type)) {
+        failed += 1
+        continue
+      }
+      const body = await readLimitedStream(upstream, MAX_IMAGE_BYTES)
+      if (body === null || body.byteLength === 0) {
+        failed += 1
+        continue
+      }
+      writeImageCache(cacheKey, type, body)
+      cached += 1
+    } catch {
+      failed += 1
+    }
+  }
+  await cacheWriteChain
+  return { sourceId, total: cases.length, cached, failed }
 }

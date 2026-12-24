@@ -457,3 +457,112 @@ export async function removeSubscription(id: string): Promise<boolean> {
     return true
   })
 }
+
+// ── batch refresh / import / export ─────────────────────────────────────
+
+export interface SubscriptionRefreshResult {
+  id: string
+  label: string
+  ok: boolean
+  cases?: number
+  error?: string
+}
+
+/** Refresh every subscription in parallel; one failure never stops the rest. */
+export async function refreshAllSubscriptions(request: typeof fetch): Promise<SubscriptionRefreshResult[]> {
+  const subscriptions = await listSubscriptions()
+  return Promise.all(subscriptions.map(async record => {
+    try {
+      const next = await refreshSubscription(request, record.id)
+      return { id: record.id, label: record.label, ok: true, cases: next.cases }
+    } catch (error) {
+      return {
+        id: record.id,
+        label: record.label,
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      }
+    }
+  }))
+}
+
+export interface SubscriptionExportEntry {
+  label: string
+  url: string
+  imageBaseUrl?: string
+}
+
+export interface SubscriptionExportFile {
+  schemaVersion: 1
+  exportedAt: string
+  subscriptions: SubscriptionExportEntry[]
+}
+
+/** Portable subscription list: only what is needed to recreate a subscription elsewhere. */
+export async function exportSubscriptions(): Promise<SubscriptionExportFile> {
+  const subscriptions = await listSubscriptions()
+  return {
+    schemaVersion: 1,
+    exportedAt: new Date().toISOString(),
+    subscriptions: subscriptions.map(({ label, url, imageBaseUrl }) => ({
+      label,
+      url,
+      ...(imageBaseUrl === undefined ? {} : { imageBaseUrl }),
+    })),
+  }
+}
+
+export interface SubscriptionImportResult {
+  created: InspirationSubscription[]
+  skipped: Array<{ label: string; url: string; reason: string }>
+  failed: Array<{ label: string; url: string; error: string }>
+}
+
+/** Import a previously exported subscription list; duplicates by URL are skipped. */
+export async function importSubscriptions(
+  request: typeof fetch,
+  entries: unknown,
+): Promise<SubscriptionImportResult> {
+  if (!Array.isArray(entries)) throw new Error('invalid-import-payload')
+  const result: SubscriptionImportResult = { created: [], skipped: [], failed: [] }
+  if (entries.length === 0) return result
+  const existing = await listSubscriptions()
+  const knownUrls = new Set(existing.map(record => record.url))
+  for (const candidate of entries.slice(0, MAX_SUBSCRIPTIONS)) {
+    const entry = typeof candidate === 'object' && candidate !== null ? candidate as Record<string, unknown> : undefined
+    const rawLabel = typeof entry?.label === 'string' ? entry.label.trim().slice(0, 120) : ''
+    const rawUrl = typeof entry?.url === 'string' ? entry.url.trim() : ''
+    const url = normalizeSubscriptionUrl(rawUrl)
+    if (url === undefined) {
+      result.failed.push({ label: rawLabel, url: rawUrl, error: 'invalid-subscription-url' })
+      continue
+    }
+    if (knownUrls.has(url)) {
+      result.skipped.push({ label: rawLabel, url, reason: 'already-exists' })
+      continue
+    }
+    const label = rawLabel.length > 0 ? rawLabel : defaultSubscriptionLabel(url)
+    try {
+      const created = await createSubscription(request, {
+        label,
+        url,
+        imageBaseUrl: typeof entry?.imageBaseUrl === 'string' ? entry.imageBaseUrl : undefined,
+      })
+      knownUrls.add(url)
+      result.created.push(created)
+    } catch (error) {
+      result.failed.push({ label, url, error: error instanceof Error ? error.message : String(error) })
+    }
+  }
+  return result
+}
+
+function defaultSubscriptionLabel(url: string): string {
+  try {
+    const parsed = new URL(url)
+    const last = parsed.pathname.split('/').filter(Boolean).pop()
+    return (last === undefined ? parsed.hostname : `${parsed.hostname}/${last}`).slice(0, 120)
+  } catch {
+    return '订阅源'
+  }
+}

@@ -472,6 +472,111 @@ describe('inspiration subscriptions', () => {
     expect(upstream).toHaveBeenCalledWith('https://cdn.example.com/a.jpg', expect.objectContaining({ redirect: 'error' }))
   })
 
+  it('exports and imports subscription lists while skipping duplicates', async () => {
+    const upstream = vi.fn<typeof fetch>(async () => new Response(JSON.stringify(snapshot), { status: 200, headers: { 'content-type': 'application/json' } }))
+    const url = await start(upstream)
+    await fetch(`${url}/subscriptions`, {
+      method: 'POST', headers: { origin: url, 'content-type': 'application/json' },
+      body: JSON.stringify({ label: 'One', url: 'https://example.com/one.json', imageBaseUrl: 'https://img.example.com' }),
+    })
+    const exported = await fetch(`${url}/subscriptions/export`, { headers: { origin: url } })
+    expect(exported.status).toBe(200)
+    const exportBody = await exported.json() as { schemaVersion: number; subscriptions: Array<{ label: string; url: string; imageBaseUrl?: string }> }
+    expect(exportBody.schemaVersion).toBe(1)
+    expect(exportBody.subscriptions).toEqual([{ label: 'One', url: 'https://example.com/one.json', imageBaseUrl: 'https://img.example.com/' }])
+
+    const imported = await fetch(`${url}/subscriptions/import`, {
+      method: 'POST', headers: { origin: url, 'content-type': 'application/json' },
+      body: JSON.stringify({ ...exportBody, subscriptions: [...exportBody.subscriptions, { label: 'Two', url: 'https://example.com/two.json' }] }),
+    })
+    expect(imported.status).toBe(200)
+    const importBody = await imported.json() as { result: { created: Array<{ id: string }>; skipped: Array<{ url: string }>; failed: unknown[] } }
+    expect(importBody.result.created).toHaveLength(1)
+    expect(importBody.result.skipped.map(item => item.url)).toEqual(['https://example.com/one.json'])
+    expect(importBody.result.failed).toHaveLength(0)
+  })
+
+  it('refreshes all subscriptions in one call and reports per-source failures', async () => {
+    let badFails = false
+    const upstream = vi.fn<typeof fetch>(async (input) => {
+      const target = String(input)
+      if (target.endsWith('bad.json') && badFails) return new Response('nope', { status: 500 })
+      return new Response(JSON.stringify(snapshot), { status: 200, headers: { 'content-type': 'application/json' } })
+    })
+    const url = await start(upstream)
+    await fetch(`${url}/subscriptions`, {
+      method: 'POST', headers: { origin: url, 'content-type': 'application/json' },
+      body: JSON.stringify({ label: 'Good', url: 'https://example.com/good.json' }),
+    })
+    await fetch(`${url}/subscriptions`, {
+      method: 'POST', headers: { origin: url, 'content-type': 'application/json' },
+      body: JSON.stringify({ label: 'Bad', url: 'https://example.com/bad.json' }),
+    })
+    badFails = true
+    const refreshed = await fetch(`${url}/subscriptions/refresh-all`, { method: 'POST', headers: { origin: url } })
+    expect(refreshed.status).toBe(200)
+    const body = await refreshed.json() as {
+      results: Array<{ id: string; ok: boolean; error?: string; cases?: number }>
+      subscriptions: Array<{ id: string; status: string }>
+      catalog: { sources: Array<{ id: string }> }
+    }
+    const good = body.results.find(item => item.id === 'sub-good')
+    const bad = body.results.find(item => item.id === 'sub-bad')
+    expect(good).toMatchObject({ ok: true, cases: 2 })
+    expect(bad?.ok).toBe(false)
+    expect(bad?.error).toContain('HTTP 500')
+    expect(body.catalog.sources.map(source => source.id)).toContain('sub-good')
+    expect(body.subscriptions.find(record => record.id === 'sub-bad')?.status).toBe('error')
+  })
+
+  it('prefetches a subscription source into the disk image cache', async () => {
+    const image = new Uint8Array(128).fill(9)
+    const upstream = vi.fn<typeof fetch>(async (input) => {
+      if (String(input).endsWith('.json')) {
+        return new Response(JSON.stringify(snapshot), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return new Response(image, { status: 200, headers: { 'content-type': 'image/jpeg', 'content-length': '128' } })
+    })
+    const url = await start(upstream)
+    await fetch(`${url}/subscriptions`, {
+      method: 'POST', headers: { origin: url, 'content-type': 'application/json' },
+      body: JSON.stringify({ label: 'Cache', url: 'https://example.com/cache.json', imageBaseUrl: 'https://img.example.com' }),
+    })
+    const prefetched = await fetch(`${url}/subscriptions/sub-cache/prefetch`, { method: 'POST', headers: { origin: url } })
+    expect(prefetched.status).toBe(200)
+    const body = await prefetched.json() as { total: number; cached: number; failed: number }
+    expect(body).toMatchObject({ total: 2, cached: 2, failed: 0 })
+    await drainCacheWrites()
+    const cacheDir = join(tmpHome!, '.dsh', 'cache', 'dsh-image-gen', 'inspiration')
+    const files = readdirSync(cacheDir).filter(name => /^sub-cache_.*\.(jpg|png|webp)$/i.test(name))
+    expect(files).toHaveLength(2)
+  })
+
+  it('drops stale cached images after a subscription refresh', async () => {
+    const image = new Uint8Array(128).fill(5)
+    let body = JSON.stringify(snapshot)
+    const upstream = vi.fn<typeof fetch>(async (input) => {
+      if (String(input).endsWith('.json')) {
+        return new Response(body, { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return new Response(image, { status: 200, headers: { 'content-type': 'image/jpeg', 'content-length': '128' } })
+    })
+    const url = await start(upstream)
+    await fetch(`${url}/subscriptions`, {
+      method: 'POST', headers: { origin: url, 'content-type': 'application/json' },
+      body: JSON.stringify({ label: 'Prune', url: 'https://example.com/prune.json', imageBaseUrl: 'https://img.example.com' }),
+    })
+    await fetch(`${url}/subscriptions/sub-prune/prefetch`, { method: 'POST', headers: { origin: url } })
+    await drainCacheWrites()
+    const cacheDir = join(tmpHome!, '.dsh', 'cache', 'dsh-image-gen', 'inspiration')
+    expect(readdirSync(cacheDir).filter(name => name.startsWith('sub-prune_'))).toHaveLength(2)
+
+    // change the snapshot so its version digest differs
+    body = JSON.stringify({ ...snapshot, updatedAt: '2027-02-02T00:00:00Z', cases: [...snapshot.cases, { id: 'c3', title: 'New', image: 'https://cdn.example.com/c.jpg', prompt: 'new prompt', category: 'Art' }] })
+    await fetch(`${url}/subscriptions/sub-prune/refresh`, { method: 'POST', headers: { origin: url } })
+    expect(readdirSync(cacheDir).filter(name => name.startsWith('sub-prune_'))).toHaveLength(0)
+  })
+
   it('rejects an invalid subscription URL and an empty case list', async () => {
     const upstream = vi.fn<typeof fetch>(async () => new Response(JSON.stringify({ cases: [] }), { status: 200 }))
     const url = await start(upstream)
