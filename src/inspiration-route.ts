@@ -27,9 +27,18 @@ import {
   type CharacterReferenceImageVariant,
   type CharacterReferenceKind,
 } from './character-reference.js'
+import {
+  createSubscription,
+  listSubscriptions,
+  loadSubscriptionSources,
+  refreshSubscription,
+  removeSubscription,
+  SUBSCRIPTION_ID_PATTERN,
+} from './inspiration-subscriptions.js'
 
 const MAX_INDEX_BYTES = 3 * 1024 * 1024
 const MAX_IMAGE_BYTES = 12 * 1024 * 1024
+const MAX_SUBSCRIPTION_BODY_BYTES = 16 * 1024
 /** 磁盘缓存上限 200MB，LRU 淘汰最旧文件 */
 const CACHE_MAX_BYTES = 200 * 1024 * 1024
 const REMOTE_API = 'https://api.github.com/repos/freestylefly/awesome-gpt-image-2/commits/main'
@@ -51,12 +60,51 @@ export function createInspirationRoute(deps: InspirationRouteDeps = {}) {
   const getRequest = () => deps.getFetch?.() ?? deps.fetch ?? fetch
   let activeCatalog = BUNDLED_INSPIRATION_CATALOG
   let triedRefreshForUnknownCase = false
+  /** Built-in sources plus every user subscription, read fresh so edits apply without a restart. */
+  const currentCatalog = async (): Promise<ResolvedInspirationCatalog> => {
+    const subscriptions = await loadSubscriptionSources()
+    if (subscriptions.length === 0) return activeCatalog
+    return { schemaVersion: 1, sources: [...activeCatalog.sources, ...subscriptions] }
+  }
 
   return async function serveInspiration(req: IncomingMessage, res: ServerResponse): Promise<void> {
     if (!sameOrigin(req)) return jsonError(res, 403, 'origin-rejected')
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`)
     if (req.method === 'GET' && url.pathname === '/catalog') {
-      return json(res, 200, publicInspirationCatalog(activeCatalog))
+      return json(res, 200, publicInspirationCatalog(await currentCatalog()))
+    }
+    if (req.method === 'GET' && url.pathname === '/subscriptions') {
+      return json(res, 200, { subscriptions: await listSubscriptions() })
+    }
+    if (req.method === 'POST' && url.pathname === '/subscriptions') {
+      try {
+        const body = JSON.parse(await readSmallBody(req, MAX_SUBSCRIPTION_BODY_BYTES)) as Record<string, unknown>
+        const record = await createSubscription(getRequest(), {
+          label: body?.label,
+          url: body?.url,
+          imageBaseUrl: body?.imageBaseUrl,
+        })
+        return json(res, 200, { subscription: record, catalog: publicInspirationCatalog(await currentCatalog()) })
+      } catch (error) {
+        return jsonError(res, 400, message(error, 'subscription-add-failed'))
+      }
+    }
+    const subscriptionRefresh = /^\/subscriptions\/(sub-[a-z0-9][a-z0-9-]{0,47})\/refresh$/u.exec(url.pathname)
+    if (req.method === 'POST' && subscriptionRefresh !== null) {
+      const id = subscriptionRefresh[1]!
+      try {
+        const record = await refreshSubscription(getRequest(), id)
+        return json(res, 200, { subscription: record, catalog: publicInspirationCatalog(await currentCatalog()) })
+      } catch (error) {
+        const code = message(error, 'subscription-refresh-failed')
+        return jsonError(res, code === 'subscription-not-found' ? 404 : 502, code)
+      }
+    }
+    const subscriptionMatch = /^\/subscriptions\/(sub-[a-z0-9][a-z0-9-]{0,47})$/u.exec(url.pathname)
+    if (req.method === 'DELETE' && subscriptionMatch !== null) {
+      const removed = await removeSubscription(subscriptionMatch[1]!)
+      if (!removed) return jsonError(res, 404, 'subscription-not-found')
+      return json(res, 200, { ok: true, catalog: publicInspirationCatalog(await currentCatalog()) })
     }
     if (req.method === 'GET' && url.pathname === '/character/catalog') {
       return json(res, 200, publicCharacterReferenceCatalog())
@@ -66,11 +114,10 @@ export function createInspirationRoute(deps: InspirationRouteDeps = {}) {
         const refreshed = await fetchSnapshot(getRequest())
         // Only the awesome-gpt-image-2 source is refreshable at runtime; the
         // handraw-style source is pinned to the bundled snapshot.
-        const handdraw = BUNDLED_INSPIRATION_CATALOG.sources.find(source => source.id === HANDDRAW_SOURCE_ID)
         const pinned = BUNDLED_INSPIRATION_CATALOG.sources.filter(source =>
           source.id === HANDDRAW_SOURCE_ID || source.id === COMMUNITY_SOURCE_ID)
         activeCatalog = { schemaVersion: 1, sources: [...refreshed.sources, ...pinned] }
-        return json(res, 200, publicInspirationCatalog(activeCatalog))
+        return json(res, 200, publicInspirationCatalog(await currentCatalog()))
       } catch (error) {
         return jsonError(res, 502, message(error, 'refresh-failed'))
       }
@@ -95,8 +142,12 @@ export function createInspirationRoute(deps: InspirationRouteDeps = {}) {
     const match = /^\/image\/([a-z0-9-]{1,80})\/([a-zA-Z0-9_-]{1,120})$/u.exec(url.pathname)
     if (req.method !== 'GET' || match === null) return jsonError(res, 404, 'not-found')
     const [, sourceId, caseId] = match
-    if (sourceId === undefined || caseId === undefined || ![INSPIRATION_SOURCE_ID, HANDDRAW_SOURCE_ID, COMMUNITY_SOURCE_ID].includes(sourceId)) return jsonError(res, 404, 'source-not-found')
-    let item = findInspirationCase(activeCatalog, sourceId, caseId)
+    if (sourceId === undefined || caseId === undefined) return jsonError(res, 404, 'source-not-found')
+    const builtinSource = [INSPIRATION_SOURCE_ID, HANDDRAW_SOURCE_ID, COMMUNITY_SOURCE_ID].includes(sourceId)
+    const subscriptionSource = !builtinSource && SUBSCRIPTION_ID_PATTERN.test(sourceId)
+    if (!builtinSource && !subscriptionSource) return jsonError(res, 404, 'source-not-found')
+    const imageCatalog = await currentCatalog()
+    let item = findInspirationCase(imageCatalog, sourceId, caseId)
     // A browser can retain a manually refreshed catalog across a plugin restart.
     // Resolve one unknown case against the fixed upstream source, then keep the
     // result in this process. Do not retry arbitrary misses indefinitely.
@@ -108,11 +159,14 @@ export function createInspirationRoute(deps: InspirationRouteDeps = {}) {
       } catch { /* best effort */ }
     }
     if (item === undefined) return jsonError(res, 404, 'case-not-found')
-    const cacheKey = `${sourceId}_${caseId}`
-    const source = activeCatalog.sources.find(candidate => candidate.id === sourceId)
+    const source = imageCatalog.sources.find(candidate => candidate.id === sourceId)
+    const cacheKey = `${sourceId}_${source?.version.slice(0, 12) ?? ''}_${caseId}`
     let result
     if (sourceId === COMMUNITY_SOURCE_ID) {
       result = await serveLocalImage(req, res, cacheKey, item.imagePath)
+    } else if (subscriptionSource) {
+      // Subscription image paths are absolute http(s) URLs validated at parse time.
+      result = await serveRemoteImage(req, res, getRequest(), cacheKey, [item.imagePath])
     } else {
       result = await serveRemoteImage(req, res, getRequest(), cacheKey, imageUrls(source, item.imagePath))
     }
@@ -355,6 +409,19 @@ function json(res: ServerResponse, status: number, value: unknown): void {
 
 function jsonError(res: ServerResponse, status: number, error: string): void {
   json(res, status, { error })
+}
+
+/** Read a bounded JSON request body; throws on overflow or timeout. */
+async function readSmallBody(req: IncomingMessage, maxBytes: number): Promise<string> {
+  const chunks: Buffer[] = []
+  let bytes = 0
+  for await (const chunk of req) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+    bytes += buffer.byteLength
+    if (bytes > maxBytes) throw new Error('request-too-large')
+    chunks.push(buffer)
+  }
+  return Buffer.concat(chunks).toString('utf8')
 }
 
 // ── 磁盘 LRU 缓存 (全异步非阻塞) ────────────────────────────────────

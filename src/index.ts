@@ -38,6 +38,7 @@ import { CANVAS_STATE_ROUTE, DEFAULT_CLOUD_TIMEOUT_MS, GALLERY_ROUTE, IMAGE_GENE
 import { createInspirationRoute } from './inspiration-route.js'
 import { BUNDLED_INSPIRATION_CATALOG, searchInspirationCases } from './inspiration.js'
 import { COMMUNITY_SOURCE_ID, HANDDRAW_SOURCE_ID, INSPIRATION_SOURCE_ID } from './inspiration.js'
+import { loadSubscriptionSources } from './inspiration-subscriptions.js'
 import { channelPollsTask, channelSelectsGif, chatToolSize, generateFromStudio, describeStudio } from './studio.js'
 import { serveStudio } from './studio-route.js'
 import { serveTestConnection } from './test-route.js'
@@ -1095,7 +1096,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     parameters: {
       query: { type: 'string', description: 'Keyword matched against titles, prompts, categories, and style/scene tags; Chinese or English. Omit to sample what a library offers.' },
       category: { type: 'string', description: 'Optional exact category filter, for example "风格 · D 日本作者 / 当代插画体系", "排版 · 信息图", or "单色 · 中性色系".' },
-      source: { type: 'string', enum: ['all', HANDDRAW_SOURCE_ID, INSPIRATION_SOURCE_ID, COMMUNITY_SOURCE_ID], description: 'Optional single library to search; omit (or use all) to search both.' },
+      source: { type: 'string', description: 'Optional single library to search: all, handraw-style, awesome-gpt-image-2, community-prompts, or a user subscription id (sub-...). Omit (or use all) to search every library.' },
       limit: { type: 'integer', description: 'Optional maximum number of hits to return, 1-20 (default 8).' },
     },
     output: {
@@ -1119,7 +1120,11 @@ export function apply(ctx: Context, config: Config = {}): void {
     async execute(rawArgs): Promise<InspirationSearchValue> {
       const args = cleanImageToolArgs(rawArgs)
       if (args.source === 'all') delete args.source
-      const { total, hits } = searchInspirationCases(BUNDLED_INSPIRATION_CATALOG, {
+      const subscriptions = await loadSubscriptionSources()
+      const catalog = subscriptions.length === 0
+        ? BUNDLED_INSPIRATION_CATALOG
+        : { schemaVersion: 1 as const, sources: [...BUNDLED_INSPIRATION_CATALOG.sources, ...subscriptions] }
+      const { total, hits } = searchInspirationCases(catalog, {
         query: args.query ?? '',
         sourceId: args.source,
         category: args.category,

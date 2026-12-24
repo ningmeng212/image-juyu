@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { BUNDLED_INSPIRATION_CATALOG, findInspirationCase, parseInspirationSnapshot, publicInspirationCatalog, searchInspirationCases } from '../src/inspiration.js'
 import { createInspirationRoute, drainCacheWrites } from '../src/inspiration-route.js'
+import { drainSubscriptionWrites, parseSubscriptionDocument } from '../src/inspiration-subscriptions.js'
 import { resolveActiveCatalog } from '../src/client/inspiration-view.js'
 
 describe('inspiration snapshot contract', () => {
@@ -360,5 +361,129 @@ describe('searchInspirationCases', () => {
     expect(searchInspirationCases(BUNDLED_INSPIRATION_CATALOG, { query: '', limit: 99 }).hits.length).toBeLessThanOrEqual(20)
     const exact = searchInspirationCases(BUNDLED_INSPIRATION_CATALOG, { query: '', category: '单色 · 中性色系' })
     expect(exact.hits.every(hit => hit.category === '单色 · 中性色系')).toBe(true)
+  })
+})
+
+describe('inspiration subscriptions', () => {
+  let server: Server | undefined
+  let tmpHome: string | undefined
+  const savedDshHome = process.env.DSH_HOME
+
+  afterEach(async () => {
+    vi.restoreAllMocks()
+    await drainSubscriptionWrites()
+    if (savedDshHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = savedDshHome
+    if (tmpHome !== undefined) {
+      try { rmSync(tmpHome, { recursive: true, force: true }) } catch {}
+      tmpHome = undefined
+    }
+    if (server !== undefined) {
+      await new Promise<void>(resolve => server!.close(() => resolve()))
+      server = undefined
+    }
+  })
+
+  async function start(fetchMock?: typeof fetch): Promise<string> {
+    tmpHome = mkdtempSync(join(tmpdir(), 'dsh-ig-sub-'))
+    process.env.DSH_HOME = join(tmpHome, '.dsh')
+    const route = createInspirationRoute(fetchMock === undefined ? {} : { fetch: fetchMock })
+    server = createServer((req, res) => { void route(req, res) })
+    await new Promise<void>(resolve => server!.listen(0, '127.0.0.1', resolve))
+    const address = server.address() as AddressInfo
+    return `http://127.0.0.1:${String(address.port)}`
+  }
+
+  const snapshot = {
+    repository: 'https://example.com/prompts',
+    categories: ['Art'],
+    styles: ['Watercolor'],
+    scenes: ['Nature'],
+    cases: [
+      { id: 'c1', title: 'Wash', image: 'https://cdn.example.com/a.jpg', prompt: 'watercolor wash', category: 'Art', styles: ['Watercolor'], scenes: ['Nature'], featured: true },
+      { id: 'c2', title: 'Ink', image: '/images/b.png', prompt: 'ink sketch', category: 'Art' },
+    ],
+  }
+
+  it('parses a subscription document, resolves relative images, and drops invalid cases', () => {
+    const source = parseSubscriptionDocument(snapshot, {
+      id: 'sub-demo', label: 'Demo', url: 'https://example.com/prompts.snapshot.json', imageBaseUrl: 'https://img.example.com',
+    }, 'v1')
+    expect(source.id).toBe('sub-demo')
+    expect(source.categories).toEqual(['Art'])
+    expect(source.cases.map(item => item.id)).toEqual(['c1', 'c2'])
+    expect(source.cases[0]?.imagePath).toBe('https://cdn.example.com/a.jpg')
+    expect(source.cases[1]?.imagePath).toBe('https://img.example.com/images/b.png')
+  })
+
+  it('adds, lists, refreshes, and removes a subscription over HTTP', async () => {
+    let body = JSON.stringify(snapshot)
+    const upstream = vi.fn<typeof fetch>(async () => new Response(body, { status: 200, headers: { 'content-type': 'application/json' } }))
+    const url = await start(upstream)
+
+    const added = await fetch(`${url}/subscriptions`, {
+      method: 'POST',
+      headers: { origin: url, 'content-type': 'application/json' },
+      body: JSON.stringify({ label: 'My Library', url: 'https://example.com/prompts.snapshot.json', imageBaseUrl: 'https://img.example.com' }),
+    })
+    expect(added.status).toBe(200)
+    const addedBody = await added.json() as { subscription: { id: string; cases: number }; catalog: { sources: { id: string }[] } }
+    expect(addedBody.subscription.id).toBe('sub-my-library')
+    expect(addedBody.subscription.cases).toBe(2)
+    expect(addedBody.catalog.sources.map(source => source.id)).toContain('sub-my-library')
+
+    const listed = await fetch(`${url}/subscriptions`, { headers: { origin: url } })
+    expect((await listed.json() as { subscriptions: unknown[] }).subscriptions).toHaveLength(1)
+
+    const catalog = await fetch(`${url}/catalog`, { headers: { origin: url } })
+    const catalogBody = await catalog.json() as { sources: { id: string; cases: unknown[] }[] }
+    const subscriptionSource = catalogBody.sources.find(source => source.id === 'sub-my-library')
+    expect(subscriptionSource?.cases).toHaveLength(2)
+    // public catalog must not leak image paths or resolved image URLs
+    expect(subscriptionSource?.cases[0]).not.toHaveProperty('imagePath')
+
+    body = JSON.stringify({ ...snapshot, cases: [...snapshot.cases, { id: 'c3', title: 'New', image: 'https://cdn.example.com/c.jpg', prompt: 'new prompt', category: 'Art' }] })
+    const refreshed = await fetch(`${url}/subscriptions/sub-my-library/refresh`, { method: 'POST', headers: { origin: url } })
+    expect(refreshed.status).toBe(200)
+    expect((await refreshed.json() as { subscription: { cases: number } }).subscription.cases).toBe(3)
+
+    const removed = await fetch(`${url}/subscriptions/sub-my-library`, { method: 'DELETE', headers: { origin: url } })
+    expect(removed.status).toBe(200)
+    const after = await fetch(`${url}/catalog`, { headers: { origin: url } })
+    expect((await after.json() as { sources: { id: string }[] }).sources.map(source => source.id)).not.toContain('sub-my-library')
+  })
+
+  it('proxies subscription images through the validated absolute URL', async () => {
+    const image = new Uint8Array(128).fill(7)
+    const upstream = vi.fn<typeof fetch>(async (input) => {
+      if (String(input).endsWith('.json')) {
+        return new Response(JSON.stringify(snapshot), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return new Response(image, { status: 200, headers: { 'content-type': 'image/jpeg', 'content-length': '128' } })
+    })
+    const url = await start(upstream)
+    await fetch(`${url}/subscriptions`, {
+      method: 'POST', headers: { origin: url, 'content-type': 'application/json' },
+      body: JSON.stringify({ label: 'Img', url: 'https://example.com/prompts.snapshot.json' }),
+    })
+    const response = await fetch(`${url}/image/sub-img/c1`, { headers: { origin: url } })
+    expect(response.status).toBe(200)
+    expect(response.headers.get('content-type')).toBe('image/jpeg')
+    expect(upstream).toHaveBeenCalledWith('https://cdn.example.com/a.jpg', expect.objectContaining({ redirect: 'error' }))
+  })
+
+  it('rejects an invalid subscription URL and an empty case list', async () => {
+    const upstream = vi.fn<typeof fetch>(async () => new Response(JSON.stringify({ cases: [] }), { status: 200 }))
+    const url = await start(upstream)
+    const invalidUrl = await fetch(`${url}/subscriptions`, {
+      method: 'POST', headers: { origin: url, 'content-type': 'application/json' },
+      body: JSON.stringify({ label: 'Bad', url: 'ftp://example.com/x.json' }),
+    })
+    expect(invalidUrl.status).toBe(400)
+    const empty = await fetch(`${url}/subscriptions`, {
+      method: 'POST', headers: { origin: url, 'content-type': 'application/json' },
+      body: JSON.stringify({ label: 'Empty', url: 'https://example.com/x.json' }),
+    })
+    expect(empty.status).toBe(400)
   })
 })

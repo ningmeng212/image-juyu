@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type FC } from 'react'
-import { AlertTriangle, Check, Clipboard, ExternalLink, ImageIcon, ImagePlus, LoaderCircle, Maximize2, Search, Shuffle, Sparkles, Star, Trash2, X } from 'lucide-react'
+import { AlertTriangle, Check, Clipboard, ExternalLink, ImageIcon, ImagePlus, LoaderCircle, Maximize2, Plus, RefreshCw, Search, Shuffle, Sparkles, Star, Trash2, X } from 'lucide-react'
 import { Download } from 'lucide-react'
 import { INSPIRATION_ROUTE } from '../shared.js'
 import { type InspirationCase, type InspirationCatalog, type InspirationSource } from '../inspiration.js'
@@ -129,6 +129,14 @@ const COPY = {
     allLoaded: '已展示全部 {count} 个案例', onlyFavorites: '仅看收藏', noFavorites: '暂无收藏的灵感案例，浏览时点击星标即可收藏。',
     favorite: '收藏', favorited: '已收藏', zoomHint: '点击放大查看', close: '关闭',
     allRatios: '全部比例', exportFavorites: '导出收藏', exportDone: '已导出 {count} 条收藏', exportNone: '暂无收藏可导出',
+    addSubscription: '添加订阅源', subscriptionUrl: '订阅源 JSON 地址', subscriptionUrlPlaceholder: 'https://example.com/prompts.json',
+    subscriptionLabel: '名称', subscriptionLabelPlaceholder: '例如：我的提示词库',
+    subscriptionImageBase: '图片根地址（可选）', subscriptionImageBasePlaceholder: 'https://example.com（相对图片路径时填写）',
+    subscriptionAdd: '添加', subscriptionAdding: '添加中…', subscriptionAdded: '订阅源已添加', subscriptionAddFailed: '添加失败：{error}',
+    subscriptionRemove: '删除订阅源', subscriptionRemoveConfirm: '删除订阅源「{name}」？', subscriptionRemoved: '订阅源已删除',
+    subscriptionRefresh: '刷新', subscriptionRefreshed: '已刷新（{count} 条）', subscriptionRefreshFailed: '刷新失败：{error}',
+    subscriptionHint: '填写返回 {cases, categories, styles, scenes} 结构的 JSON 地址；图片可为绝对地址或站内相对路径。',
+    subscriptionLoadFailed: '订阅源读取失败',
     composeTab: '宝玉维度组合',
     composeHint: '五个维度自由拼接封面 Prompt，数据源自宝玉封图 skill（JimLiu/baoyu-skills，MIT）。',
     composeType: '类型', composePalette: '色板', composeRendering: '渲染', composeText: '文字', composeMood: '情绪',
@@ -147,6 +155,14 @@ const COPY = {
     allLoaded: 'All {count} examples displayed', onlyFavorites: 'Favorites only', noFavorites: 'No favorited examples yet. Click the star icon on any card to save.',
     favorite: 'Favorite', favorited: 'Favorited', zoomHint: 'Click to zoom in', close: 'Close',
     allRatios: 'All ratios', exportFavorites: 'Export favorites', exportDone: 'Exported {count} favorites', exportNone: 'No favorites to export',
+    addSubscription: 'Add source', subscriptionUrl: 'Subscription JSON URL', subscriptionUrlPlaceholder: 'https://example.com/prompts.json',
+    subscriptionLabel: 'Name', subscriptionLabelPlaceholder: 'e.g. My prompt library',
+    subscriptionImageBase: 'Image base URL (optional)', subscriptionImageBasePlaceholder: 'https://example.com (for relative image paths)',
+    subscriptionAdd: 'Add', subscriptionAdding: 'Adding…', subscriptionAdded: 'Source added', subscriptionAddFailed: 'Failed to add: {error}',
+    subscriptionRemove: 'Remove source', subscriptionRemoveConfirm: 'Remove source "{name}"?', subscriptionRemoved: 'Source removed',
+    subscriptionRefresh: 'Refresh', subscriptionRefreshed: 'Refreshed ({count} cases)', subscriptionRefreshFailed: 'Refresh failed: {error}',
+    subscriptionHint: 'A JSON document with {cases, categories, styles, scenes}; images may be absolute URLs or site-relative paths.',
+    subscriptionLoadFailed: 'Could not load subscription sources',
     composeTab: 'Baoyu Composer',
     composeHint: 'Stitch a cover prompt from five dimensions, based on the baoyu cover-image skill (JimLiu/baoyu-skills, MIT).',
     composeType: 'Type', composePalette: 'Palette', composeRendering: 'Rendering', composeText: 'Text', composeMood: 'Mood',
@@ -185,6 +201,13 @@ export const InspirationView: FC<{
   const [onlyFavorites, setOnlyFavorites] = useState(false)
   const [onlyFeatured, setOnlyFeatured] = useState(false)
   const [ratio, setRatio] = useState('')
+  const [subscriptionOpen, setSubscriptionOpen] = useState(false)
+  const [subscriptionLabel, setSubscriptionLabel] = useState('')
+  const [subscriptionUrl, setSubscriptionUrl] = useState('')
+  const [subscriptionImageBase, setSubscriptionImageBase] = useState('')
+  const [subscriptionBusy, setSubscriptionBusy] = useState(false)
+  const [subscriptionError, setSubscriptionError] = useState('')
+  const [subscriptionRefreshId, setSubscriptionRefreshId] = useState('')
   const [lightboxCase, setLightboxCase] = useState<{ sourceId: string; caseId: string; revision: string; title: string; alt: string } | null>(null)
   const [toast, setToast] = useState<{ text: string; isError?: boolean } | null>(null)
   const [referenceBusy, setReferenceBusy] = useState(false)
@@ -463,6 +486,86 @@ export const InspirationView: FC<{
     }
   }
 
+  const applyCatalog = (next: InspirationCatalog, selectId?: string) => {
+    setCatalog(next)
+    void saveCachedInspirationCatalog(next)
+    if (selectId !== undefined) setActiveSourceId(selectId)
+  }
+
+  const addSubscription = async () => {
+    if (subscriptionBusy) return
+    const label = subscriptionLabel.trim()
+    const url = subscriptionUrl.trim()
+    if (label.length === 0 || url.length === 0) {
+      setSubscriptionError(t('subscriptionAddFailed', { error: 'label/url required' }))
+      return
+    }
+    setSubscriptionBusy(true)
+    setSubscriptionError('')
+    try {
+      const response = await fetch(`${INSPIRATION_ROUTE}/subscriptions`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ label, url, imageBaseUrl: subscriptionImageBase.trim() }),
+      })
+      const payload = await response.json().catch(() => null) as { subscription?: { id: string }; catalog?: InspirationCatalog; error?: string } | null
+      if (!response.ok || payload === null || payload.catalog === undefined) {
+        throw new Error(payload?.error ?? `HTTP ${String(response.status)}`)
+      }
+      applyCatalog(payload.catalog, payload.subscription?.id)
+      setSubscriptionOpen(false)
+      setSubscriptionLabel('')
+      setSubscriptionUrl('')
+      setSubscriptionImageBase('')
+      showToast(t('subscriptionAdded'))
+    } catch (error: unknown) {
+      setSubscriptionError(t('subscriptionAddFailed', { error: error instanceof Error ? error.message : String(error) }))
+    } finally {
+      setSubscriptionBusy(false)
+    }
+  }
+
+  const refreshSubscriptionSource = async (id: string) => {
+    if (subscriptionRefreshId !== '') return
+    setSubscriptionRefreshId(id)
+    try {
+      const response = await fetch(`${INSPIRATION_ROUTE}/subscriptions/${encodeURIComponent(id)}/refresh`, {
+        method: 'POST',
+        credentials: 'same-origin',
+      })
+      const payload = await response.json().catch(() => null) as { catalog?: InspirationCatalog; subscription?: { cases: number }; error?: string } | null
+      if (!response.ok || payload === null || payload.catalog === undefined) {
+        throw new Error(payload?.error ?? `HTTP ${String(response.status)}`)
+      }
+      applyCatalog(payload.catalog)
+      showToast(t('subscriptionRefreshed', { count: String(payload.subscription?.cases ?? 0) }))
+    } catch (error: unknown) {
+      showToast(t('subscriptionRefreshFailed', { error: error instanceof Error ? error.message : String(error) }), true)
+    } finally {
+      setSubscriptionRefreshId('')
+    }
+  }
+
+  const removeSubscriptionSource = async (id: string, name: string) => {
+    if (typeof window !== 'undefined' && !window.confirm(t('subscriptionRemoveConfirm', { name }))) return
+    try {
+      const response = await fetch(`${INSPIRATION_ROUTE}/subscriptions/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        credentials: 'same-origin',
+      })
+      const payload = await response.json().catch(() => null) as { catalog?: InspirationCatalog; error?: string } | null
+      if (!response.ok || payload === null || payload.catalog === undefined) {
+        throw new Error(payload?.error ?? `HTTP ${String(response.status)}`)
+      }
+      applyCatalog(payload.catalog)
+      if (activeSourceId === id) switchSource(payload.catalog.sources[0]?.id ?? '')
+      showToast(t('subscriptionRemoved'))
+    } catch (error: unknown) {
+      showToast(t('subscriptionAddFailed', { error: error instanceof Error ? error.message : String(error) }), true)
+    }
+  }
+
   const clearCache = async () => {
     if (clearingCache) return
     setClearingCache(true)
@@ -535,16 +638,40 @@ export const InspirationView: FC<{
       {catalog !== null ? (
         <div className="dsh-ig-inspiration-sources" role="tablist">
           {catalog.sources.map(item => (
-            <button
-              key={item.id}
-              type="button"
-              role="tab"
-              aria-selected={!composerActive && !characterActive && item.id === source?.id}
-              className={`dsh-ig-inspiration-source-chip ${!composerActive && !characterActive && item.id === source?.id ? 'is-active' : ''}`}
-              onClick={() => switchSource(item.id)}
-            >
-              {item.label}
-            </button>
+            <span key={item.id} className="dsh-ig-inspiration-source-wrap">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={!composerActive && !characterActive && item.id === source?.id}
+                className={`dsh-ig-inspiration-source-chip ${!composerActive && !characterActive && item.id === source?.id ? 'is-active' : ''}`}
+                onClick={() => switchSource(item.id)}
+              >
+                {item.label}
+              </button>
+              {item.id.startsWith('sub-') ? (
+                <span className="dsh-ig-inspiration-source-actions">
+                  <button
+                    type="button"
+                    className="dsh-ig-inspiration-source-action"
+                    title={t('subscriptionRefresh')}
+                    aria-label={t('subscriptionRefresh')}
+                    disabled={subscriptionRefreshId === item.id}
+                    onClick={() => void refreshSubscriptionSource(item.id)}
+                  >
+                    {subscriptionRefreshId === item.id ? <LoaderCircle className="dsh-ig-spin" size={11} /> : <RefreshCw size={11} />}
+                  </button>
+                  <button
+                    type="button"
+                    className="dsh-ig-inspiration-source-action is-danger"
+                    title={t('subscriptionRemove')}
+                    aria-label={t('subscriptionRemove')}
+                    onClick={() => void removeSubscriptionSource(item.id, item.label)}
+                  >
+                    <Trash2 size={11} />
+                  </button>
+                </span>
+              ) : null}
+            </span>
           ))}
           <button
             type="button"
@@ -568,6 +695,17 @@ export const InspirationView: FC<{
               {pickLocaleText(language, { zh: '角色制作', en: 'Character maker', fr: 'Créateur de personnage', ru: 'Конструктор персонажа' })}
             </button>
           ) : null}
+          <button
+            type="button"
+            role="tab"
+            aria-selected={false}
+            className="dsh-ig-inspiration-source-chip dsh-ig-inspiration-source-add"
+            title={t('addSubscription')}
+            onClick={() => { setSubscriptionError(''); setSubscriptionOpen(true) }}
+          >
+            <Plus size={11} />
+            {t('addSubscription')}
+          </button>
         </div>
       ) : null}
       {composerActive ? (
@@ -804,6 +942,65 @@ export const InspirationView: FC<{
             >
               {clearingCache ? <LoaderCircle className="dsh-ig-spin" size={13} /> : null}
               {t('confirmClear')}
+            </button>
+          </div>
+        </div>
+      </div>
+    )}
+
+    {/* 添加订阅源弹窗 */}
+    {subscriptionOpen && (
+      <div className="dsh-ig-inspiration-modal-backdrop" onClick={() => setSubscriptionOpen(false)}>
+        <div className="dsh-ig-inspiration-modal" onClick={e => e.stopPropagation()} role="dialog" aria-modal="true" aria-label={t('addSubscription')}>
+          <h3>{t('addSubscription')}</h3>
+          <p className="dsh-ig-inspiration-modal-hint">{t('subscriptionHint')}</p>
+          <label className="dsh-ig-inspiration-modal-field">
+            <span>{t('subscriptionLabel')}</span>
+            <input
+              value={subscriptionLabel}
+              onChange={event => setSubscriptionLabel(event.target.value)}
+              placeholder={t('subscriptionLabelPlaceholder')}
+              disabled={subscriptionBusy}
+            />
+          </label>
+          <label className="dsh-ig-inspiration-modal-field">
+            <span>{t('subscriptionUrl')}</span>
+            <input
+              value={subscriptionUrl}
+              onChange={event => setSubscriptionUrl(event.target.value)}
+              placeholder={t('subscriptionUrlPlaceholder')}
+              inputMode="url"
+              disabled={subscriptionBusy}
+            />
+          </label>
+          <label className="dsh-ig-inspiration-modal-field">
+            <span>{t('subscriptionImageBase')}</span>
+            <input
+              value={subscriptionImageBase}
+              onChange={event => setSubscriptionImageBase(event.target.value)}
+              placeholder={t('subscriptionImageBasePlaceholder')}
+              inputMode="url"
+              disabled={subscriptionBusy}
+            />
+          </label>
+          {subscriptionError !== '' ? <p className="dsh-ig-inspiration-modal-error">{subscriptionError}</p> : null}
+          <div className="dsh-ig-inspiration-modal-actions">
+            <button
+              type="button"
+              className="dsh-ig-inspiration-modal-btn"
+              onClick={() => setSubscriptionOpen(false)}
+              disabled={subscriptionBusy}
+            >
+              {t('cancel')}
+            </button>
+            <button
+              type="button"
+              className="dsh-ig-inspiration-modal-btn is-primary"
+              onClick={() => void addSubscription()}
+              disabled={subscriptionBusy}
+            >
+              {subscriptionBusy ? <LoaderCircle className="dsh-ig-spin" size={13} /> : <Plus size={13} />}
+              {subscriptionBusy ? t('subscriptionAdding') : t('subscriptionAdd')}
             </button>
           </div>
         </div>
@@ -1117,12 +1314,12 @@ export function resolveActiveCatalog(bundled?: InspirationCatalog, cached?: Insp
   if (!cachedIsNewer) return bundled
 
   // 用缓存的刷新源替换 bundled 的对应源；固定源保持 bundled 版本；
-  // 缓存里 bundled 未提供的源（例如来自更新版本插件）原样保留。
+  // 缓存里 bundled 未提供的源不再保留：它们只能是已删除的订阅源，复活会让
+  // 用户删掉的源重新出现。
   const sources = bundled.sources.map(source => source.id === bundledSource.id ? cachedSource : source)
-  const extra = cached.sources.filter(source => !bundled.sources.some(candidate => candidate.id === source.id))
-  if (extra.length === 0 && sources.length === cached.sources.length
+  if (sources.length === cached.sources.length
     && sources.every((source, index) => source === cached.sources[index])) {
     return cached
   }
-  return { schemaVersion: 1, sources: [...sources, ...extra] }
+  return { schemaVersion: 1, sources }
 }
