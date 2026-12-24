@@ -1,0 +1,152 @@
+{
+  "repository": "https://github.com/shanliuling/dsh-image-gen-community",
+  "updatedAt": "2026-12-24T00:00:00+08:00",
+  "categories": [
+    "人物肖像",
+    "风景建筑",
+    "动漫插画",
+    "产品摄影",
+    "3D 渲染",
+    "抽象艺术"
+  ],
+  "styles": [
+    "写实",
+    "扁平插画",
+    "水彩",
+    "赛博朋克",
+    "极简",
+    "油画",
+    "像素画",
+    " claymation"
+  ],
+  "scenes": [
+    "室内",
+    "室外",
+    "夜景",
+    "街景",
+    "工作室",
+    "自然风光"
+  ],
+  "cases": [
+    {
+      "id": "community-001",
+      "title": "赛博朋克街头肖像",
+      "imageAlt": "霓虹灯下的年轻人像，赛博朋克风格",
+      "image": "/images/community-001.png",
+      "prompt": "Cyberpunk street portrait of a young person, neon lights, rainy night, high detail, cinematic lighting, 8k, photorealistic --ar 3:4 --style raw",
+      "promptPreview": "Cyberpunk street portrait of a young person, neon lights, rainy night, high detail, cinematic lighting",
+      "category": "人物肖像",
+      "styles": ["写实", "赛博朋克"],
+      "scenes": ["夜景", "街景"],
+      "featured": true
+    },
+    {
+      "id": "community-002",
+      "title": "极简主义工作室产品摄影",
+      "imageAlt": "白色背景下的护肤品瓶子，极简产品摄影",
+      "image": "/images/community-002.png",
+      "prompt": "Minimalist studio product photography, skincare bottle on white background, soft lighting, clean composition, commercial quality, 8k --ar 1:1",
+      "promptPreview": "Minimalist studio product photography, skincare bottle on white background, soft lighting",
+      "category": "产品摄影",
+      "styles": ["极简", "写实"],
+      "scenes": ["工作室"],
+      "featured": true
+    },
+    {
+      "id": "community-003",
+      "title": "扁平插画风格咖啡店",
+      "imageAlt": "咖啡店内部，扁平插画风格，温暖色调",
+      "image": "/images/community-003.png",
+      "prompt": "Flat illustration style coffee shop interior, warm colors, cozy atmosphere, vector art, clean lines, soft shadows --ar 16:9",
+      "promptPreview": "Flat illustration style coffee shop interior, warm colors, cozy atmosphere",
+      "category": "室内",
+      "styles": ["扁平插画"],
+      "scenes": ["室内"],
+      "featured": true
+    },
+    {
+      "id": "community-004",
+      "title": "水彩风格山水风光",
+      "imageAlt": "群山与湖泊，水彩画风格，柔和边缘",
+      "image": "/images/community-004.png",
+      "prompt": "Watercolor style landscape painting, mountains and lake, soft edges, pastel colors, dreamy atmosphere, paper texture --ar 16:9",
+      "promptPreview": "Watercolor style landscape painting, mountains and lake, soft edges, pastel colors",
+      "category": "风景建筑",
+      "styles": ["水彩"],
+      "scenes": ["自然风光", "室外"],
+      "featured": false
+    },
+    {
+      "id": "community-005",
+      "title": "3D 渲染可爱机器人",
+      "imageAlt": "可爱的小型机器人，3D 渲染，Pixar 风格，明亮色彩",
+      "image": "/images/community-005.png",
+      "prompt": "Cute small robot, 3D render, Pixar style, bright colors, octane render, studio lighting, high detail, 4k --ar 1:1",
+      "promptPreview": "Cute small robot, 3D render, Pixar style, bright colors, octane render",
+      "category": "3D 渲染",
+      "styles": ["3D 渲染"],
+      "scenes": ["工作室"],
+      "featured": false
+    },
+    {
+      "id": "community-006",
+      "title": "油画风格古典肖像",
+      "imageAlt": "古典人物肖像，油画质感，柔和光影",
+      "image": "/images/community-006.png",
+      "prompt": "Classical oil painting portrait, soft lighting, renaissance style, canvas texture, rich colors, dramatic chiaroscuro --ar 3:4",
+      "promptPreview": "Classical oil painting portrait, soft lighting, renaissance style",
+      "category": "人物肖像",
+      "styles": ["油画"],
+      "scenes": ["室内"],
+      "featured": false
+    },
+    {
+      "id": "community-007",
+      "title": "像素画夜景城市",
+      "imageAlt": "像素艺术风格的夜景城市天际线",
+      "image": "/images/community-007.png",
+      "prompt": "Pixel art night city skyline, retro game style, neon signs, dark blue sky, 16-bit aesthetic, crisp pixels --ar 16:9",
+      "promptPreview": "Pixel art night city skyline, retro game style, neon signs",
+      "category": "风景建筑",
+      "styles": ["像素画"],
+      "scenes": ["夜景", "街景"],
+      "featured": false
+    },
+    {
+      "id": "community-008",
+      "title": "抽象艺术色彩场",
+      "imageAlt": "抽象色彩场艺术，大胆笔触，现代风格",
+      "image": "/images/community-008.png",
+      "prompt": "Abstract color field painting, bold brushstrokes, modern style, vibrant colors, minimal composition, gallery quality --ar 1:1",
+      "promptPreview": "Abstract color field painting, bold brushstrokes, modern style",
+      "category": "抽象艺术",
+      "styles": ["抽象艺术"],
+      "scenes": ["室内"],
+      "featured": false
+    },
+    {
+      "id": "community-009",
+      "title": "赛博朋克机械臂特写",
+      "imageAlt": "赛博朋克机械臂特写，金属质感，细节丰富",
+      "image": "/images/community-009.png",
+      "prompt": "Cyberpunk mechanical arm close-up, metallic texture, detailed wiring, neon accent lights, macro photography, 8k --ar 3:4",
+      "promptPreview": "Cyberpunk mechanical arm close-up, metallic texture, detailed wiring",
+      "category": "产品摄影",
+      "styles": ["写实", "赛博朋克"],
+      "scenes": ["工作室"],
+      "featured": false
+    },
+    {
+      "id": "community-010",
+      "title": "极简建筑剪影",
+      "imageAlt": "现代建筑剪影，落日背景，极简构图",
+      "image": "/images/community-010.png",
+      "prompt": "Minimalist architecture silhouette, sunset background, clean lines, geometric shapes, golden hour, high contrast --ar 16:9",
+      "promptPreview": "Minimalist architecture silhouette, sunset background, clean lines",
+      "category": "风景建筑",
+      "styles": ["极简"],
+      "scenes": ["室外"],
+      "featured": false
+    }
+  ]
+}
