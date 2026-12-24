@@ -54,6 +54,27 @@
 
 <br />
 
+---
+
+> ### 🍴 这是一个二开分支（dsh-image-gen-juyu）
+>
+> 本仓库基于 [shanliuling/dsh-image-gen](https://github.com/shanliuling/dsh-image-gen) v0.14.2（Apache-2.0）二次开发，保留原 LICENSE 与全部版权声明。相对上游新增：
+>
+> - **社区灵感源 `community-prompts`**：内置 10 条示例提示词 + 本地 PNG 图片服务；
+> - **自定义订阅源导入**：灵感库里点「+ 添加订阅源」，填一个 JSON 地址即可作为新源出现，支持刷新/删除，`find_inspiration` 也能搜到；
+> - **灵感库筛选/收藏扩展**：精选筛选、按 `--ar` 比例筛选、收藏夹一键导出 `.txt`。
+>
+> 完整变更见 [CHANGES-community.md](CHANGES-community.md)。
+>
+> **安装（本仓库）**：
+> ```bash
+> dsh plugin --profile web add github:ningmeng212/image-juyu
+> ```
+> 或在 DSH 网页版 **Plugins → Add plugin** 填入 `github:ningmeng212/image-juyu`。
+> 包名 `dsh-image-gen-juyu`，与上游 `dsh-image-gen` 互不冲突，可并存安装。
+
+---
+
 `dsh-image-gen` 是 DeepSeek Harness 的原生图像创作插件。它不是在对话框里塞一个生图按钮，而是让 **Agent 本身学会画图**：它能一次规划并生成一整组图，能看懂你在画布上的涂鸦和圈选，能自己去灵感库里找合适的风格模板。需要精细控制时，还有 Studio 工作台、多模型对比和图库。
 
 > **已有 ChatGPT、Grok 或 Google 订阅？直接登录即可生图，无需额外购买 API Key。**
@@ -61,10 +82,10 @@
 支持：Gemini · OpenAI / Compatible · Seedream · DashScope · Grok Imagine · GLM-Image · 本地 ComfyUI
 
 ```bash
-pnpm dsh plugin --profile web add dsh-image-gen@latest
+dsh plugin --profile web add github:ningmeng212/image-juyu
 ```
 
-> 每个版本的更新内容见 [Releases](https://github.com/shanliuling/dsh-image-gen/releases)。
+> 本二开分支的版本与变更见本仓库 [Releases](https://github.com/ningmeng212/image-juyu/releases) / [CHANGES-community.md](CHANGES-community.md)。
 
 ## 赞助商与合作伙伴
 
@@ -142,15 +163,16 @@ pnpm dsh plugin --profile web add dsh-image-gen@latest
 <summary><strong>其他安装方式（全局 / GitHub 直装 / 本地调试）</strong></summary>
 
 ```bash
-# 若已将 dsh 安装为系统全局命令：
+# 全局命令安装（npm 上的上游原版）：
 dsh plugin --profile web add dsh-image-gen@latest
 
-# 从 GitHub 仓库直接安装最新代码：
-pnpm dsh plugin --profile web add git+https://github.com/shanliuling/dsh-image-gen.git
+# 本二开分支（GitHub 直装，自动触发构建）：
+dsh plugin --profile web add github:ningmeng212/image-juyu
 
 # 本地克隆源码开发安装：
-git clone https://github.com/shanliuling/dsh-image-gen.git
-pnpm dsh plugin --profile web add ./dsh-image-gen
+git clone https://github.com/ningmeng212/image-juyu.git
+cd image-juyu && pnpm install && pnpm run build
+dsh plugin --profile web add "$(pwd)"
 ```
 
 </details>
@@ -562,8 +584,8 @@ pnpm dsh plugin --profile web add dsh-image-gen@latest
 ## 本地开发
 
 ```bash
-git clone https://github.com/shanliuling/dsh-image-gen.git
-cd dsh-image-gen
+git clone https://github.com/ningmeng212/image-juyu.git
+cd image-juyu
 
 pnpm install
 pnpm run typecheck
@@ -573,7 +595,7 @@ pnpm run pack:check
 pnpm run test:package
 ```
 
-依赖要求与 `test:package` 的测试范围等维护者说明见 [CONTRIBUTING.md](CONTRIBUTING.md)。欢迎通过 [Issues](https://github.com/shanliuling/dsh-image-gen/issues) 反馈问题，或阅读贡献指南后提交 Pull Request。
+依赖要求与 `test:package` 的测试范围等维护者说明见 [CONTRIBUTING.md](CONTRIBUTING.md)。欢迎通过 [Issues](https://github.com/ningmeng212/image-juyu/issues) 反馈问题，或阅读贡献指南后提交 Pull Request。
 
 ## 鸣谢
 

@@ -1,17 +1,17 @@
 {
-  "name": "dsh-image-gen",
-  "version": "0.14.2",
-  "description": "Bring ChatGPT-like image generation to DeepSeek Harness — Gemini, OpenAI, Seedream, DashScope, local ComfyUI & more.",
+  "name": "dsh-image-gen-juyu",
+  "version": "1.0.0",
+  "description": "dsh-image-gen 二开版 — 新增社区灵感源、自定义订阅源导入、精选/比例筛选与收藏导出（基于 shanliuling/dsh-image-gen，Apache-2.0）",
   "type": "module",
   "author": "shanliuling",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/shanliuling/dsh-image-gen.git"
+    "url": "git+https://github.com/ningmeng212/image-juyu.git"
   },
   "bugs": {
-    "url": "https://github.com/shanliuling/dsh-image-gen/issues"
+    "url": "https://github.com/ningmeng212/image-juyu/issues"
   },
-  "homepage": "https://github.com/shanliuling/dsh-image-gen#readme",
+  "homepage": "https://github.com/ningmeng212/image-juyu#readme",
   "icon": "./assets/dsh-image-gen-icon.jpg",
   "main": "lib/index.js",
   "types": "lib/types/index.d.ts",
