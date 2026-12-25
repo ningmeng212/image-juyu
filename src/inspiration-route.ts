@@ -242,7 +242,18 @@ async function serveRemoteImage(
   }
   const requestEpoch = diskCacheEpoch
   let lastFailure: string | undefined
-  for (const imageUrl of urls) {
+  
+  // Expand URLs with GitHub proxies for raw.githubusercontent.com
+  const candidateUrls: string[] = []
+  for (const url of urls) {
+    candidateUrls.push(url)
+    if (url.includes('raw.githubusercontent.com')) {
+      candidateUrls.push(url.replace('https://raw.githubusercontent.com', 'https://mirror.ghproxy.com/https://raw.githubusercontent.com'))
+      candidateUrls.push(url.replace('https://raw.githubusercontent.com', 'https://ghproxy.com/https://raw.githubusercontent.com'))
+    }
+  }
+  
+  for (const imageUrl of candidateUrls) {
     try {
       const upstream = await request(imageUrl, {
         signal: AbortSignal.timeout(12_000),

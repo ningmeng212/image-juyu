@@ -332,7 +332,7 @@ export function mergeSubscriptionSources(sources: ResolvedSource[]): ResolvedSou
     id: `${SUBSCRIPTION_ID_PREFIX}merged`,
     label: '整合订阅源',
     repository: sources.map(item => item.repository).filter(Boolean).join(' ; ') || '',
-    version: createHash('sha256').update(Array.from(seen).join('\n')).digest('hex'),
+    version: createHash('sha256').update(sources.map(s => s.id).join('\n') + ':' + String(mergedCases.length)).digest('hex'),
     updatedAt: now,
     categories: Array.from(categories),
     styles: Array.from(styles),

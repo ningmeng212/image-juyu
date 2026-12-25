@@ -450,8 +450,8 @@ export function apply(ctx: Context): void {
     ;(owner.slots.inject as (key: string, factory: () => () => void) => void)('plugins.bundle.config', () => ownerRegister({
       name: 'plugins.bundle.config',
       // Keyed slots select by bundle package name, and this plugin ships as the
-      // 'dsh-image-gen' bundle.
-      key: 'dsh-image-gen',
+      // 'dsh-image-gen-juyu' package.
+      key: 'dsh-image-gen-juyu',
       locale,
       inject: injectSettingsFace,
     }, ImageGenerationSettingsCard))
