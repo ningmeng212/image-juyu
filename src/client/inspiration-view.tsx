@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type FC } from 'react'
-import { AlertTriangle, Check, Clipboard, ExternalLink, ImageIcon, ImagePlus, LoaderCircle, Maximize2, Plus, RefreshCw, Search, Shuffle, Sparkles, Star, Trash2, X } from 'lucide-react'
-import { Download } from 'lucide-react'
+import { AlertTriangle, Check, Clipboard, ExternalLink, ImageIcon, ImagePlus, LoaderCircle, Maximize2, Search, Shuffle, Sparkles, Star, Trash2, X } from 'lucide-react'
 import { INSPIRATION_ROUTE } from '../shared.js'
 import { type InspirationCase, type InspirationCatalog, type InspirationSource } from '../inspiration.js'
 import { clearInspirationImageCache, evictInspirationImage, fetchInspirationImage } from './inspiration-image-cache.js'
@@ -110,12 +109,6 @@ function translateTag(name: string, lang: Language): string {
   return TAG_MAP_ZH[name] ?? name
 }
 
-/** Aspect ratio declared inside a prompt (`--ar 3:4` / `aspect_ratio: 16:9`); '' when absent. */
-function caseRatio(prompt: string): string {
-  const match = /(?:--ar\b|aspect[_ ]?ratio["'\s:=]+)\s*(\d{1,2}:\d{1,2})/i.exec(prompt)
-  return match === null ? '' : match[1]!
-}
-
 const COPY = {
   zh: {
     kicker: 'Prompt inspiration', title: '灵感素材', subtitle: '从公开案例中找构图、质感和文字处理，再带回工作台继续调整。',
@@ -128,24 +121,6 @@ const COPY = {
     loading: '正在读取素材库…', loadFailed: '素材库读取失败，请稍后重试。', copyFailed: '复制失败', retry: '重新加载', imageFailed: '图片暂时无法读取', featured: '精选', updated: '素材已更新（{count} 条）', updateFailed: '更新失败，仍在使用当前内置素材。',
     allLoaded: '已展示全部 {count} 个案例', onlyFavorites: '仅看收藏', noFavorites: '暂无收藏的灵感案例，浏览时点击星标即可收藏。',
     favorite: '收藏', favorited: '已收藏', zoomHint: '点击放大查看', close: '关闭',
-    allRatios: '全部比例', exportFavorites: '导出收藏', exportDone: '已导出 {count} 条收藏', exportNone: '暂无收藏可导出',
-    addSubscription: '添加订阅源', subscriptionUrl: '订阅源 JSON 地址', subscriptionUrlPlaceholder: 'https://example.com/prompts.json',
-    subscriptionLabel: '名称', subscriptionLabelPlaceholder: '例如：我的提示词库',
-    subscriptionImageBase: '图片根地址（可选）', subscriptionImageBasePlaceholder: 'https://example.com（相对图片路径时填写）',
-    subscriptionAdd: '添加', subscriptionAdding: '添加中…', subscriptionAdded: '订阅源已添加', subscriptionAddFailed: '添加失败：{error}',
-    subscriptionRemove: '删除订阅源', subscriptionRemoveConfirm: '删除订阅源「{name}」？', subscriptionRemoved: '订阅源已删除',
-    subscriptionRefresh: '刷新', subscriptionRefreshed: '已刷新（{count} 条）', subscriptionRefreshFailed: '刷新失败：{error}',
-    subscriptionHint: '填写返回 {cases, categories, styles, scenes} 结构的 JSON 地址；图片可为绝对地址或站内相对路径。',
-    subscriptionLoadFailed: '订阅源读取失败',
-    subscriptionRefreshAll: '刷新全部订阅源', subscriptionRefreshingAll: '正在刷新全部…',
-    subscriptionRefreshAllDone: '已刷新 {ok} 个订阅源，{failed} 个失败',
-    subscriptionImport: '导入订阅源', subscriptionImporting: '导入中…',
-    subscriptionImportDone: '导入完成：新增 {created}，跳过 {skipped}，失败 {failed}',
-    subscriptionExport: '导出订阅源', subscriptionExportDone: '已导出 {count} 个订阅源', subscriptionExportNone: '没有订阅源可导出',
-    subscriptionImportFailed: '导入失败：{error}',
-    subscriptionStatusError: '订阅源出错：{error}',
-    subscriptionPrefetch: '预缓存图片', subscriptionPrefetching: '预缓存中…',
-    subscriptionPrefetchDone: '已缓存 {cached}/{total} 张图片', subscriptionPrefetchFailed: '预缓存失败：{error}',
     composeTab: '宝玉维度组合',
     composeHint: '五个维度自由拼接封面 Prompt，数据源自宝玉封图 skill（JimLiu/baoyu-skills，MIT）。',
     composeType: '类型', composePalette: '色板', composeRendering: '渲染', composeText: '文字', composeMood: '情绪',
@@ -163,24 +138,6 @@ const COPY = {
     loading: 'Loading inspiration…', loadFailed: 'Could not load the inspiration library.', copyFailed: 'Failed to copy', retry: 'Retry', imageFailed: 'Image is temporarily unavailable', featured: 'Featured', updated: 'Updated ({count} examples)', updateFailed: 'Update failed. The current bundled library is still available.',
     allLoaded: 'All {count} examples displayed', onlyFavorites: 'Favorites only', noFavorites: 'No favorited examples yet. Click the star icon on any card to save.',
     favorite: 'Favorite', favorited: 'Favorited', zoomHint: 'Click to zoom in', close: 'Close',
-    allRatios: 'All ratios', exportFavorites: 'Export favorites', exportDone: 'Exported {count} favorites', exportNone: 'No favorites to export',
-    addSubscription: 'Add source', subscriptionUrl: 'Subscription JSON URL', subscriptionUrlPlaceholder: 'https://example.com/prompts.json',
-    subscriptionLabel: 'Name', subscriptionLabelPlaceholder: 'e.g. My prompt library',
-    subscriptionImageBase: 'Image base URL (optional)', subscriptionImageBasePlaceholder: 'https://example.com (for relative image paths)',
-    subscriptionAdd: 'Add', subscriptionAdding: 'Adding…', subscriptionAdded: 'Source added', subscriptionAddFailed: 'Failed to add: {error}',
-    subscriptionRemove: 'Remove source', subscriptionRemoveConfirm: 'Remove source "{name}"?', subscriptionRemoved: 'Source removed',
-    subscriptionRefresh: 'Refresh', subscriptionRefreshed: 'Refreshed ({count} cases)', subscriptionRefreshFailed: 'Refresh failed: {error}',
-    subscriptionHint: 'A JSON document with {cases, categories, styles, scenes}; images may be absolute URLs or site-relative paths.',
-    subscriptionLoadFailed: 'Could not load subscription sources',
-    subscriptionRefreshAll: 'Refresh all sources', subscriptionRefreshingAll: 'Refreshing all…',
-    subscriptionRefreshAllDone: 'Refreshed {ok} sources, {failed} failed',
-    subscriptionImport: 'Import sources', subscriptionImporting: 'Importing…',
-    subscriptionImportDone: 'Imported: {created} added, {skipped} skipped, {failed} failed',
-    subscriptionExport: 'Export sources', subscriptionExportDone: 'Exported {count} sources', subscriptionExportNone: 'No sources to export',
-    subscriptionImportFailed: 'Import failed: {error}',
-    subscriptionStatusError: 'Source error: {error}',
-    subscriptionPrefetch: 'Cache images', subscriptionPrefetching: 'Caching…',
-    subscriptionPrefetchDone: 'Cached {cached}/{total} images', subscriptionPrefetchFailed: 'Cache failed: {error}',
     composeTab: 'Baoyu Composer',
     composeHint: 'Stitch a cover prompt from five dimensions, based on the baoyu cover-image skill (JimLiu/baoyu-skills, MIT).',
     composeType: 'Type', composePalette: 'Palette', composeRendering: 'Rendering', composeText: 'Text', composeMood: 'Mood',
@@ -217,19 +174,6 @@ export const InspirationView: FC<{
   const [copied, setCopied] = useState(false)
   const [favorites, setFavorites] = useState<Set<string>>(() => loadInspirationFavorites())
   const [onlyFavorites, setOnlyFavorites] = useState(false)
-  const [onlyFeatured, setOnlyFeatured] = useState(false)
-  const [ratio, setRatio] = useState('')
-  const [subscriptionOpen, setSubscriptionOpen] = useState(false)
-  const [subscriptionLabel, setSubscriptionLabel] = useState('')
-  const [subscriptionUrl, setSubscriptionUrl] = useState('')
-  const [subscriptionImageBase, setSubscriptionImageBase] = useState('')
-  const [subscriptionBusy, setSubscriptionBusy] = useState(false)
-  const [subscriptionError, setSubscriptionError] = useState('')
-  const [subscriptionRefreshId, setSubscriptionRefreshId] = useState('')
-  const [subscriptionRefreshingAll, setSubscriptionRefreshingAll] = useState(false)
-  const [subscriptionImporting, setSubscriptionImporting] = useState(false)
-  const [subscriptionPrefetchId, setSubscriptionPrefetchId] = useState('')
-  const [subscriptionRecords, setSubscriptionRecords] = useState<Record<string, { status: 'ok' | 'error'; error?: string; updatedAt: number; cases: number }>>({})
   const [lightboxCase, setLightboxCase] = useState<{ sourceId: string; caseId: string; revision: string; title: string; alt: string } | null>(null)
   const [toast, setToast] = useState<{ text: string; isError?: boolean } | null>(null)
   const [referenceBusy, setReferenceBusy] = useState(false)
@@ -270,31 +214,6 @@ export const InspirationView: FC<{
     })
   }
 
-  // 收藏夹跨源导出：把所有源里已收藏的案例整理成一个 txt 下载
-  const exportFavorites = () => {
-    if (catalog === null) return
-    const lines: string[] = []
-    for (const item of catalog.sources) {
-      for (const caseItem of item.cases) {
-        if (!favorites.has(caseItem.id)) continue
-        lines.push(`# [${item.label} · ${caseItem.category}] ${caseItem.title}`, caseItem.prompt, '')
-      }
-    }
-    if (lines.length === 0) {
-      showToast(t('exportNone'), true)
-      return
-    }
-    const header = `# ${language === 'zh' ? '灵感收藏导出' : 'Inspiration favorites export'} · ${new Date().toISOString().slice(0, 10)}\n\n`
-    const blob = new Blob([header + lines.join('\n')], { type: 'text/plain;charset=utf-8' })
-    const url = URL.createObjectURL(blob)
-    const anchor = document.createElement('a')
-    anchor.href = url
-    anchor.download = `dsh-inspiration-favorites-${new Date().toISOString().slice(0, 10)}.txt`
-    anchor.click()
-    URL.revokeObjectURL(url)
-    showToast(t('exportDone', { count: String(lines.length / 3) }))
-  }
-
   const loadCatalog = async (method: 'GET' | 'POST' = 'GET') => {
     const response = await fetch(`${INSPIRATION_ROUTE}/${method === 'GET' ? 'catalog' : 'refresh'}`, {
       method,
@@ -319,24 +238,9 @@ export const InspirationView: FC<{
     }
   }
 
-  const loadSubscriptionRecords = async () => {
-    try {
-      const response = await fetch(`${INSPIRATION_ROUTE}/subscriptions`, { credentials: 'same-origin' })
-      if (!response.ok) return
-      const payload = await response.json().catch(() => null) as { subscriptions?: Array<{ id: string; status: 'ok' | 'error'; error?: string; updatedAt: number; cases: number }> } | null
-      if (payload === null || !Array.isArray(payload.subscriptions)) return
-      const next: Record<string, { status: 'ok' | 'error'; error?: string; updatedAt: number; cases: number }> = {}
-      for (const record of payload.subscriptions) {
-        next[record.id] = { status: record.status, ...(record.error === undefined ? {} : { error: record.error }), updatedAt: record.updatedAt, cases: record.cases }
-      }
-      setSubscriptionRecords(next)
-    } catch { /* best effort; the catalog still loads without status metadata */ }
-  }
-
   useEffect(() => {
     let mounted = true
     setCatalogError(false)
-    void loadSubscriptionRecords()
     void Promise.allSettled([loadCatalog(), loadCachedInspirationCatalog()]).then(([server, cache]) => {
       if (!mounted) return
       const cached = cache.status === 'fulfilled' ? cache.value : undefined
@@ -390,8 +294,6 @@ export const InspirationView: FC<{
     const query = search.trim().toLowerCase()
     return source.cases.filter(item => {
       if (onlyFavorites && !favorites.has(item.id)) return false
-      if (onlyFeatured && !item.featured) return false
-      if (ratio !== '' && caseRatio(item.prompt) !== ratio) return false
       if (category && item.category !== category) return false
       if (style && !item.styles.includes(style)) return false
       if (scene && !item.scenes.includes(scene)) return false
@@ -401,25 +303,10 @@ export const InspirationView: FC<{
       const translatedScenes = item.scenes.map(s => translateTag(s, language))
       return [item.title, item.prompt, item.category, translatedCat, ...item.styles, ...translatedStyles, ...item.scenes, ...translatedScenes].some(value => value.toLowerCase().includes(query))
     })
-  }, [source, search, category, style, scene, onlyFavorites, onlyFeatured, ratio, favorites, language])
+  }, [source, search, category, style, scene, onlyFavorites, favorites, language])
 
-  useEffect(() => setVisibleLimit(60), [search, category, style, scene, onlyFavorites, onlyFeatured, ratio])
+  useEffect(() => setVisibleLimit(60), [search, category, style, scene, onlyFavorites])
   const visibleCases = matchingCases.slice(0, visibleLimit)
-
-  // 当前源里声明了比例的案例所用到的比例清单；没有比例数据时不渲染下拉
-  const ratioOptions = useMemo(() => {
-    if (source === null) return []
-    const seen = new Set<string>()
-    for (const item of source.cases) {
-      const value = caseRatio(item.prompt)
-      if (value !== '') seen.add(value)
-    }
-    const toFraction = (value: string): number => {
-      const [w, h] = value.split(':').map(Number)
-      return w !== undefined && h !== undefined && h !== 0 ? w / h : Number.NaN
-    }
-    return [...seen].sort((a, b) => toFraction(a) - toFraction(b))
-  }, [source])
 
   // 每个分类在当前筛选下的命中数：驱动导航芯片的计数与可用性
   const categoryCounts = useMemo(() => {
@@ -523,208 +410,6 @@ export const InspirationView: FC<{
     }
   }
 
-  const applyCatalog = (next: InspirationCatalog, selectId?: string) => {
-    setCatalog(next)
-    void saveCachedInspirationCatalog(next)
-    if (selectId !== undefined) setActiveSourceId(selectId)
-  }
-
-  const addSubscription = async () => {
-    if (subscriptionBusy) return
-    const label = subscriptionLabel.trim()
-    const url = subscriptionUrl.trim()
-    if (label.length === 0 || url.length === 0) {
-      setSubscriptionError(t('subscriptionAddFailed', { error: 'label/url required' }))
-      return
-    }
-    setSubscriptionBusy(true)
-    setSubscriptionError('')
-    try {
-      const response = await fetch(`${INSPIRATION_ROUTE}/subscriptions`, {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ label, url, imageBaseUrl: subscriptionImageBase.trim() }),
-      })
-      const payload = await response.json().catch(() => null) as { subscription?: { id: string }; catalog?: InspirationCatalog; error?: string } | null
-      if (!response.ok || payload === null || payload.catalog === undefined) {
-        throw new Error(payload?.error ?? `HTTP ${String(response.status)}`)
-      }
-      applyCatalog(payload.catalog, payload.subscription?.id)
-      setSubscriptionOpen(false)
-      setSubscriptionLabel('')
-      setSubscriptionUrl('')
-      setSubscriptionImageBase('')
-      showToast(t('subscriptionAdded'))
-    } catch (error: unknown) {
-      setSubscriptionError(t('subscriptionAddFailed', { error: error instanceof Error ? error.message : String(error) }))
-    } finally {
-      setSubscriptionBusy(false)
-    }
-  }
-
-  const refreshSubscriptionSource = async (id: string) => {
-    if (subscriptionRefreshId !== '') return
-    setSubscriptionRefreshId(id)
-    try {
-      const response = await fetch(`${INSPIRATION_ROUTE}/subscriptions/${encodeURIComponent(id)}/refresh`, {
-        method: 'POST',
-        credentials: 'same-origin',
-      })
-      const payload = await response.json().catch(() => null) as { catalog?: InspirationCatalog; subscription?: { cases: number }; error?: string } | null
-      if (!response.ok || payload === null || payload.catalog === undefined) {
-        throw new Error(payload?.error ?? `HTTP ${String(response.status)}`)
-      }
-      applyCatalog(payload.catalog)
-      setSubscriptionRecords(previous => {
-        const next = { ...previous }
-        next[id] = { status: 'ok', updatedAt: Date.now(), cases: payload.subscription?.cases ?? 0 }
-        return next
-      })
-      showToast(t('subscriptionRefreshed', { count: String(payload.subscription?.cases ?? 0) }))
-    } catch (error: unknown) {
-      await loadSubscriptionRecords()
-      showToast(t('subscriptionRefreshFailed', { error: error instanceof Error ? error.message : String(error) }), true)
-    } finally {
-      setSubscriptionRefreshId('')
-    }
-  }
-
-  const removeSubscriptionSource = async (id: string, name: string) => {
-    if (typeof window !== 'undefined' && !window.confirm(t('subscriptionRemoveConfirm', { name }))) return
-    try {
-      const response = await fetch(`${INSPIRATION_ROUTE}/subscriptions/${encodeURIComponent(id)}`, {
-        method: 'DELETE',
-        credentials: 'same-origin',
-      })
-      const payload = await response.json().catch(() => null) as { catalog?: InspirationCatalog; error?: string } | null
-      if (!response.ok || payload === null || payload.catalog === undefined) {
-        throw new Error(payload?.error ?? `HTTP ${String(response.status)}`)
-      }
-      applyCatalog(payload.catalog)
-      if (activeSourceId === id) switchSource(payload.catalog.sources[0]?.id ?? '')
-      showToast(t('subscriptionRemoved'))
-    } catch (error: unknown) {
-      showToast(t('subscriptionAddFailed', { error: error instanceof Error ? error.message : String(error) }), true)
-    }
-  }
-
-  const refreshAllSubscriptions = async () => {
-    if (subscriptionRefreshingAll) return
-    setSubscriptionRefreshingAll(true)
-    try {
-      const response = await fetch(`${INSPIRATION_ROUTE}/subscriptions/refresh-all`, {
-        method: 'POST',
-        credentials: 'same-origin',
-      })
-      const payload = await response.json().catch(() => null) as {
-        results?: Array<{ id: string; ok: boolean; cases?: number; error?: string }>
-        catalog?: InspirationCatalog
-        subscriptions?: Array<{ id: string; status: 'ok' | 'error'; error?: string; updatedAt: number; cases: number }>
-      } | null
-      if (!response.ok || payload === null || payload.catalog === undefined) {
-        throw new Error(payload && 'error' in payload && payload.error ? String((payload as { error?: string }).error) : `HTTP ${String(response.status)}`)
-      }
-      applyCatalog(payload.catalog)
-      if (Array.isArray(payload.subscriptions)) {
-        const next: Record<string, { status: 'ok' | 'error'; error?: string; updatedAt: number; cases: number }> = {}
-        for (const record of payload.subscriptions) {
-          next[record.id] = { status: record.status, ...(record.error === undefined ? {} : { error: record.error }), updatedAt: record.updatedAt, cases: record.cases }
-        }
-        setSubscriptionRecords(next)
-      }
-      const ok = payload.results?.filter(item => item.ok).length ?? 0
-      const failed = payload.results?.filter(item => !item.ok).length ?? 0
-      showToast(t('subscriptionRefreshAllDone', { ok: String(ok), failed: String(failed) }), failed > 0)
-    } catch (error: unknown) {
-      showToast(t('subscriptionRefreshFailed', { error: error instanceof Error ? error.message : String(error) }), true)
-    } finally {
-      setSubscriptionRefreshingAll(false)
-    }
-  }
-
-  const importSubscriptions = async (file: File) => {
-    if (subscriptionImporting) return
-    setSubscriptionImporting(true)
-    try {
-      const text = await file.text()
-      const parsed = JSON.parse(text) as unknown
-      const response = await fetch(`${INSPIRATION_ROUTE}/subscriptions/import`, {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(parsed),
-      })
-      const payload = await response.json().catch(() => null) as {
-        result?: { created: unknown[]; skipped: unknown[]; failed: unknown[] }
-        catalog?: InspirationCatalog
-        subscriptions?: Array<{ id: string; status: 'ok' | 'error'; error?: string; updatedAt: number; cases: number }>
-        error?: string
-      } | null
-      if (!response.ok || payload === null || payload.catalog === undefined || payload.result === undefined) {
-        throw new Error(payload?.error ?? `HTTP ${String(response.status)}`)
-      }
-      applyCatalog(payload.catalog)
-      if (Array.isArray(payload.subscriptions)) {
-        const next: Record<string, { status: 'ok' | 'error'; error?: string; updatedAt: number; cases: number }> = {}
-        for (const record of payload.subscriptions) {
-          next[record.id] = { status: record.status, ...(record.error === undefined ? {} : { error: record.error }), updatedAt: record.updatedAt, cases: record.cases }
-        }
-        setSubscriptionRecords(next)
-      }
-      showToast(t('subscriptionImportDone', {
-        created: String(payload.result.created.length),
-        skipped: String(payload.result.skipped.length),
-        failed: String(payload.result.failed.length),
-      }), payload.result.failed.length > 0)
-    } catch (error: unknown) {
-      showToast(t('subscriptionImportFailed', { error: error instanceof Error ? error.message : String(error) }), true)
-    } finally {
-      setSubscriptionImporting(false)
-    }
-  }
-
-  const exportSubscriptions = async () => {
-    try {
-      const response = await fetch(`${INSPIRATION_ROUTE}/subscriptions/export`, { credentials: 'same-origin' })
-      if (!response.ok) throw new Error(`HTTP ${String(response.status)}`)
-      const payload = await response.json() as { subscriptions?: unknown[] }
-      const count = payload.subscriptions?.length ?? 0
-      if (count === 0) {
-        showToast(t('subscriptionExportNone'), true)
-        return
-      }
-      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json;charset=utf-8' })
-      const url = URL.createObjectURL(blob)
-      const anchor = document.createElement('a')
-      anchor.href = url
-      anchor.download = `dsh-inspiration-subscriptions-${new Date().toISOString().slice(0, 10)}.json`
-      anchor.click()
-      URL.revokeObjectURL(url)
-      showToast(t('subscriptionExportDone', { count: String(count) }))
-    } catch (error: unknown) {
-      showToast(t('subscriptionImportFailed', { error: error instanceof Error ? error.message : String(error) }), true)
-    }
-  }
-
-  const prefetchSubscriptionSource = async (id: string) => {
-    if (subscriptionPrefetchId !== '') return
-    setSubscriptionPrefetchId(id)
-    try {
-      const response = await fetch(`${INSPIRATION_ROUTE}/subscriptions/${encodeURIComponent(id)}/prefetch`, {
-        method: 'POST',
-        credentials: 'same-origin',
-      })
-      const payload = await response.json().catch(() => null) as { total?: number; cached?: number; failed?: number; error?: string } | null
-      if (!response.ok || payload === null) throw new Error(payload?.error ?? `HTTP ${String(response.status)}`)
-      showToast(t('subscriptionPrefetchDone', { cached: String(payload.cached ?? 0), total: String(payload.total ?? 0) }), (payload.failed ?? 0) > 0)
-    } catch (error: unknown) {
-      showToast(t('subscriptionPrefetchFailed', { error: error instanceof Error ? error.message : String(error) }), true)
-    } finally {
-      setSubscriptionPrefetchId('')
-    }
-  }
-
   const clearCache = async () => {
     if (clearingCache) return
     setClearingCache(true)
@@ -797,54 +482,16 @@ export const InspirationView: FC<{
       {catalog !== null ? (
         <div className="dsh-ig-inspiration-sources" role="tablist">
           {catalog.sources.map(item => (
-            <span key={item.id} className="dsh-ig-inspiration-source-wrap">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={!composerActive && !characterActive && item.id === source?.id}
-                className={`dsh-ig-inspiration-source-chip ${!composerActive && !characterActive && item.id === source?.id ? 'is-active' : ''} ${item.id.startsWith('sub-') && subscriptionRecords[item.id]?.status === 'error' ? 'is-error' : ''}`}
-                onClick={() => switchSource(item.id)}
-                title={item.id.startsWith('sub-') && subscriptionRecords[item.id]?.status === 'error'
-                  ? t('subscriptionStatusError', { error: subscriptionRecords[item.id]?.error ?? 'error' })
-                  : undefined}
-              >
-                {item.label}
-                {item.id.startsWith('sub-') && subscriptionRecords[item.id]?.status === 'error' ? <AlertTriangle size={10} /> : null}
-              </button>
-              {item.id.startsWith('sub-') ? (
-                <span className="dsh-ig-inspiration-source-actions">
-                  <button
-                    type="button"
-                    className="dsh-ig-inspiration-source-action"
-                    title={t('subscriptionRefresh')}
-                    aria-label={t('subscriptionRefresh')}
-                    disabled={subscriptionRefreshId === item.id}
-                    onClick={() => void refreshSubscriptionSource(item.id)}
-                  >
-                    {subscriptionRefreshId === item.id ? <LoaderCircle className="dsh-ig-spin" size={11} /> : <RefreshCw size={11} />}
-                  </button>
-                  <button
-                    type="button"
-                    className="dsh-ig-inspiration-source-action"
-                    title={t('subscriptionPrefetch')}
-                    aria-label={t('subscriptionPrefetch')}
-                    disabled={subscriptionPrefetchId === item.id}
-                    onClick={() => void prefetchSubscriptionSource(item.id)}
-                  >
-                    {subscriptionPrefetchId === item.id ? <LoaderCircle className="dsh-ig-spin" size={11} /> : <Download size={11} />}
-                  </button>
-                  <button
-                    type="button"
-                    className="dsh-ig-inspiration-source-action is-danger"
-                    title={t('subscriptionRemove')}
-                    aria-label={t('subscriptionRemove')}
-                    onClick={() => void removeSubscriptionSource(item.id, item.label)}
-                  >
-                    <Trash2 size={11} />
-                  </button>
-                </span>
-              ) : null}
-            </span>
+            <button
+              key={item.id}
+              type="button"
+              role="tab"
+              aria-selected={!composerActive && !characterActive && item.id === source?.id}
+              className={`dsh-ig-inspiration-source-chip ${!composerActive && !characterActive && item.id === source?.id ? 'is-active' : ''}`}
+              onClick={() => switchSource(item.id)}
+            >
+              {item.label}
+            </button>
           ))}
           <button
             type="button"
@@ -868,58 +515,6 @@ export const InspirationView: FC<{
               {pickLocaleText(language, { zh: '角色制作', en: 'Character maker', fr: 'Créateur de personnage', ru: 'Конструктор персонажа' })}
             </button>
           ) : null}
-          <button
-            type="button"
-            role="tab"
-            aria-selected={false}
-            className="dsh-ig-inspiration-source-chip dsh-ig-inspiration-source-add"
-            title={t('addSubscription')}
-            onClick={() => { setSubscriptionError(''); setSubscriptionOpen(true) }}
-          >
-            <Plus size={11} />
-            {t('addSubscription')}
-          </button>
-          {catalog.sources.some(item => item.id.startsWith('sub-')) ? (
-            <>
-              <button
-                type="button"
-                className="dsh-ig-inspiration-source-chip"
-                title={t('subscriptionRefreshAll')}
-                onClick={() => void refreshAllSubscriptions()}
-                disabled={subscriptionRefreshingAll}
-              >
-                {subscriptionRefreshingAll ? <LoaderCircle className="dsh-ig-spin" size={11} /> : <RefreshCw size={11} />}
-                {subscriptionRefreshingAll ? t('subscriptionRefreshingAll') : t('subscriptionRefreshAll')}
-              </button>
-              <button
-                type="button"
-                className="dsh-ig-inspiration-source-chip"
-                title={t('subscriptionExport')}
-                onClick={() => void exportSubscriptions()}
-              >
-                <Download size={11} />
-                {t('subscriptionExport')}
-              </button>
-            </>
-          ) : null}
-          <label
-            className="dsh-ig-inspiration-source-chip dsh-ig-inspiration-source-add"
-            title={t('subscriptionImport')}
-          >
-            {subscriptionImporting ? <LoaderCircle className="dsh-ig-spin" size={11} /> : <ImagePlus size={11} />}
-            {subscriptionImporting ? t('subscriptionImporting') : t('subscriptionImport')}
-            <input
-              type="file"
-              accept="application/json,.json"
-              style={{ display: 'none' }}
-              disabled={subscriptionImporting}
-              onChange={event => {
-                const file = event.target.files?.[0]
-                event.target.value = ''
-                if (file !== undefined) void importSubscriptions(file)
-              }}
-            />
-          </label>
         </div>
       ) : null}
       {composerActive ? (
@@ -949,24 +544,6 @@ export const InspirationView: FC<{
           <Star size={14} className={onlyFavorites ? 'fill-star' : ''} />
           <span>{t('onlyFavorites')}{favorites.size > 0 ? ` (${favorites.size})` : ''}</span>
         </button>
-        <button
-          type="button"
-          className={`dsh-ig-inspiration-fav-filter ${onlyFeatured ? 'is-active' : ''}`}
-          onClick={() => setOnlyFeatured(prev => !prev)}
-          title={t('featured')}
-        >
-          <Sparkles size={14} />
-          <span>{t('featured')}</span>
-        </button>
-        <button
-          type="button"
-          className="dsh-ig-inspiration-fav-filter"
-          onClick={exportFavorites}
-          title={t('exportFavorites')}
-        >
-          <Download size={14} />
-          <span>{t('exportFavorites')}</span>
-        </button>
         <select value={category} onChange={event => setCategory(event.target.value)} aria-label={t('allCategories')}>
           <option value="">{t('allCategories')}</option>
           {source.categories.map(item => <option key={item} value={item}>{translateTag(item, language)}</option>)}
@@ -979,12 +556,6 @@ export const InspirationView: FC<{
           <option value="">{t('allScenes')}</option>
           {source.scenes.map(item => <option key={item} value={item}>{translateTag(item, language)}</option>)}
         </select>
-        {ratioOptions.length > 0 ? (
-          <select value={ratio} onChange={event => setRatio(event.target.value)} aria-label={t('allRatios')}>
-            <option value="">{t('allRatios')}</option>
-            {ratioOptions.map(item => <option key={item} value={item}>{item}</option>)}
-          </select>
-        ) : null}
       </div>
       <nav className="dsh-ig-inspiration-catnav" aria-label={t('categoryNav')}>
         <button
@@ -1156,65 +727,6 @@ export const InspirationView: FC<{
             >
               {clearingCache ? <LoaderCircle className="dsh-ig-spin" size={13} /> : null}
               {t('confirmClear')}
-            </button>
-          </div>
-        </div>
-      </div>
-    )}
-
-    {/* 添加订阅源弹窗 */}
-    {subscriptionOpen && (
-      <div className="dsh-ig-inspiration-modal-backdrop" onClick={() => setSubscriptionOpen(false)}>
-        <div className="dsh-ig-inspiration-modal" onClick={e => e.stopPropagation()} role="dialog" aria-modal="true" aria-label={t('addSubscription')}>
-          <h3>{t('addSubscription')}</h3>
-          <p className="dsh-ig-inspiration-modal-hint">{t('subscriptionHint')}</p>
-          <label className="dsh-ig-inspiration-modal-field">
-            <span>{t('subscriptionLabel')}</span>
-            <input
-              value={subscriptionLabel}
-              onChange={event => setSubscriptionLabel(event.target.value)}
-              placeholder={t('subscriptionLabelPlaceholder')}
-              disabled={subscriptionBusy}
-            />
-          </label>
-          <label className="dsh-ig-inspiration-modal-field">
-            <span>{t('subscriptionUrl')}</span>
-            <input
-              value={subscriptionUrl}
-              onChange={event => setSubscriptionUrl(event.target.value)}
-              placeholder={t('subscriptionUrlPlaceholder')}
-              inputMode="url"
-              disabled={subscriptionBusy}
-            />
-          </label>
-          <label className="dsh-ig-inspiration-modal-field">
-            <span>{t('subscriptionImageBase')}</span>
-            <input
-              value={subscriptionImageBase}
-              onChange={event => setSubscriptionImageBase(event.target.value)}
-              placeholder={t('subscriptionImageBasePlaceholder')}
-              inputMode="url"
-              disabled={subscriptionBusy}
-            />
-          </label>
-          {subscriptionError !== '' ? <p className="dsh-ig-inspiration-modal-error">{subscriptionError}</p> : null}
-          <div className="dsh-ig-inspiration-modal-actions">
-            <button
-              type="button"
-              className="dsh-ig-inspiration-modal-btn"
-              onClick={() => setSubscriptionOpen(false)}
-              disabled={subscriptionBusy}
-            >
-              {t('cancel')}
-            </button>
-            <button
-              type="button"
-              className="dsh-ig-inspiration-modal-btn is-primary"
-              onClick={() => void addSubscription()}
-              disabled={subscriptionBusy}
-            >
-              {subscriptionBusy ? <LoaderCircle className="dsh-ig-spin" size={13} /> : <Plus size={13} />}
-              {subscriptionBusy ? t('subscriptionAdding') : t('subscriptionAdd')}
             </button>
           </div>
         </div>
@@ -1513,27 +1025,13 @@ export function resolveActiveCatalog(bundled?: InspirationCatalog, cached?: Insp
     return bundled
   }
 
-  // 2. 只有 awesome-gpt-image-2 可在运行时刷新，因此只有它可能比 bundled 新。
-  // 其余源（handraw-style 等）随插件包发布：缓存里可能缺少
-  // 新版本新增的源，或留着旧快照，所以一律以 bundled 为准。
+  // 2. 有更新时间戳时，取较新的那个（例如发新版插件时 bundled 较新；用户手动刷新成功时 cached 较新）
   const bundledTime = bundledSource.updatedAt ? Date.parse(bundledSource.updatedAt) : NaN
   const cachedTime = cachedSource.updatedAt ? Date.parse(cachedSource.updatedAt) : NaN
-  let cachedIsNewer: boolean
   if (Number.isFinite(bundledTime) && Number.isFinite(cachedTime)) {
-    cachedIsNewer = cachedTime > bundledTime
-  } else {
-    // 3. 缺少有效时间戳时：若缓存的案例数更多，说明是用户手动拉取的新快照，保留缓存；否则优先随插件发版的 bundled
-    cachedIsNewer = cachedSource.cases.length > bundledSource.cases.length
+    return cachedTime > bundledTime ? cached : bundled
   }
-  if (!cachedIsNewer) return bundled
 
-  // 用缓存的刷新源替换 bundled 的对应源；固定源保持 bundled 版本；
-  // 缓存里 bundled 未提供的源不再保留：它们只能是已删除的订阅源，复活会让
-  // 用户删掉的源重新出现。
-  const sources = bundled.sources.map(source => source.id === bundledSource.id ? cachedSource : source)
-  if (sources.length === cached.sources.length
-    && sources.every((source, index) => source === cached.sources[index])) {
-    return cached
-  }
-  return { schemaVersion: 1, sources }
+  // 3. 缺少有效时间戳时：若缓存的案例数更多，说明是用户手动拉取的新快照，保留缓存；否则优先随插件发版的 bundled
+  return cachedSource.cases.length > bundledSource.cases.length ? cached : bundled
 }

@@ -10,9 +10,9 @@
  * dist/src/plugin/project.js.
  *
  * The dsh-subscriptions antigravity vendor left the OAuth client empty
- * (Google's is confidential); this fork restores the Antigravity CLI's public
- * client id, with the secret supplied via ANTIGRAVITY_CLIENT_SECRET so the
- * repository never carries a credential.
+ * (Google's is confidential); the remix package ships the Antigravity CLI's
+ * own embedded client id/secret, which the community treats as public the
+ * same way Codex CLI's and grok-cli's are.
  */
 import { randomUUID } from 'node:crypto'
 import { buildAuthorizeUrl, formTokenRequest, type Pkce } from '../oauth.js'
@@ -29,14 +29,17 @@ const SCOPE = [
   'https://www.googleapis.com/auth/experimentsandconfigs',
 ].join(' ')
 
-/** Antigravity CLI's embedded OAuth client, treated as public like Codex's. */
-export const ANTIGRAVITY_CLIENT_ID = '1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com'
-// Public client credentials for the Antigravity CLI. Google's OAuth console
-// shows these to the app owner only; they are safe to ship because the
-// authorization code exchange is bound to the CLI's public client, and they are
-// the same value any other installer of this plugin must use.
+/**
+ * Antigravity subscription vendor OAuth client credentials.
+ *
+ * Google's OAuth console shows these values only to the app owner, and a
+ * public repository must never carry them. Read them from the environment:
+ * the DSH host layers its managed store behind these names, or a user can
+ * export them before starting DSH. Nothing here falls back to a hardcoded
+ * literal, so the repository stays free of credentials.
+ */
+export const ANTIGRAVITY_CLIENT_ID = process.env.ANTIGRAVITY_CLIENT_ID ?? ''
 export const ANTIGRAVITY_CLIENT_SECRET = process.env.ANTIGRAVITY_CLIENT_SECRET ?? ''
-
 export const ANTIGRAVITY_REDIRECT_URI = 'http://localhost:51121/oauth-callback'
 
 /**

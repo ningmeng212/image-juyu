@@ -1,6 +1,6 @@
 /** Restricted HTTP surface for the public inspiration snapshot and its images. */
 import { createHash } from 'node:crypto'
-import { mkdir, readdir, readFile, stat, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, stat, unlink, utimes, writeFile } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { join } from 'node:path'
 import { resolveDshHome } from './dsh-home.js'
@@ -25,6 +25,7 @@ import {
   type CharacterReferenceImageVariant,
   type CharacterReferenceKind,
 } from './character-reference.js'
+
 import {
   createSubscription,
   exportSubscriptions,
@@ -41,12 +42,16 @@ import {
 
 const MAX_INDEX_BYTES = 3 * 1024 * 1024
 const MAX_IMAGE_BYTES = 12 * 1024 * 1024
-const MAX_SUBSCRIPTION_BODY_BYTES = 16 * 1024
-const MAX_SUBSCRIPTION_IMPORT_BODY_BYTES = 128 * 1024
-/** Upper bound on one prefetch call so a huge subscription cannot pin the server. */
-const MAX_PREFETCH_IMAGES = 200
-/** 磁盘缓存上限 200MB，LRU 淘汰最旧文件 */
-const CACHE_MAX_BYTES = 200 * 1024 * 1024
+/** 默认磁盘缓存上限 512MB，足够容纳灵感库与角色参考库缩略图工作集 */
+const DEFAULT_CACHE_MAX_BYTES = 512 * 1024 * 1024
+/** 单域名连续网络/超时失败达到该阈值后触发短时熔断 */
+const DEFAULT_HOST_FAILURE_THRESHOLD = 3
+/** 域名熔断冷却时间，避免不可达域名持续占满浏览器同源并发连接 */
+const DEFAULT_HOST_FAILURE_TTL_MS = 60_000
+/** 单次上游图片拉取超时 */
+const DEFAULT_UPSTREAM_TIMEOUT_MS = 12_000
+/** 命中缓存时回写 mtime 的节流间隔，兼顾重启后 LRU 顺序与读取性能 */
+const UTIME_TOUCH_INTERVAL_MS = 60_000
 const REMOTE_API = 'https://api.github.com/repos/freestylefly/awesome-gpt-image-2/commits/main'
 const REMOTE_RAW = 'https://raw.githubusercontent.com/freestylefly/awesome-gpt-image-2'
 
@@ -54,112 +59,59 @@ export interface InspirationRouteDeps {
   fetch?: typeof fetch
   /** Resolve the transport for each request so settings changes take effect without a restart. */
   getFetch?: () => typeof fetch
+  /** Maximum total disk cache size in bytes (default: 512 MiB). */
+  cacheMaxBytes?: number
+  /** Consecutive network/timeout failures before temporarily skipping a host (default: 3). */
+  hostFailureThreshold?: number
+  /** How long a tripped host is skipped before allowing a probe request (default: 60_000 ms). */
+  hostFailureTtlMs?: number
+  /** Per-request upstream fetch timeout (default: 12_000 ms). */
+  upstreamTimeoutMs?: number
+  /** Clock hook for deterministic circuit-breaker tests (default: Date.now). */
+  now?: () => number
+  /** When true, user subscription sources are merged into the inspiration catalog. */
+  includeSubscriptions?: boolean
+}
+
+interface HostFailureState {
+  consecutiveFailures: number
+  openUntil: number
 }
 
 /**
  * The browser can request only catalog metadata or a `(sourceId, caseId)` pair.
  * It cannot provide a URL, filename, host or image path to proxy.
  */
-let diskCacheEpoch = 0
-
 export function createInspirationRoute(deps: InspirationRouteDeps = {}) {
   const getRequest = () => deps.getFetch?.() ?? deps.fetch ?? fetch
+  const now = deps.now ?? Date.now
+  const hostFailureThreshold = deps.hostFailureThreshold ?? DEFAULT_HOST_FAILURE_THRESHOLD
+  const hostFailureTtlMs = deps.hostFailureTtlMs ?? DEFAULT_HOST_FAILURE_TTL_MS
+  const upstreamTimeoutMs = deps.upstreamTimeoutMs ?? DEFAULT_UPSTREAM_TIMEOUT_MS
+  const cache = createDiskImageCache(deps.cacheMaxBytes ?? DEFAULT_CACHE_MAX_BYTES, now)
+  const hostFailures = new Map<string, HostFailureState>()
+  let diskCacheEpoch = 0
   let activeCatalog = BUNDLED_INSPIRATION_CATALOG
   let triedRefreshForUnknownCase = false
-  /** Built-in sources plus every user subscription, read fresh so edits apply without a restart. */
-  const currentCatalog = async (): Promise<ResolvedInspirationCatalog> => {
-    const subscriptions = await loadSubscriptionSources()
-    if (subscriptions.length === 0) return activeCatalog
-    const merged = mergeSubscriptionSources(subscriptions)
-    const subscriptionSources = merged === undefined ? subscriptions : [merged]
-    return { schemaVersion: 1, sources: [...activeCatalog.sources, ...subscriptionSources] }
+
+  async function mergedCatalog(): Promise<ResolvedInspirationCatalog> {
+    if (deps.includeSubscriptions !== true) return activeCatalog
+    try {
+      const subscriptionSources = await loadSubscriptionSources()
+      if (subscriptionSources.length === 0) return activeCatalog
+      const merged = mergeSubscriptionSources(subscriptionSources)
+      const extra = merged === undefined ? subscriptionSources : [merged]
+      return { schemaVersion: 1, sources: [...activeCatalog.sources, ...extra] }
+    } catch {
+      return activeCatalog
+    }
   }
 
   return async function serveInspiration(req: IncomingMessage, res: ServerResponse): Promise<void> {
     if (!sameOrigin(req)) return jsonError(res, 403, 'origin-rejected')
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`)
     if (req.method === 'GET' && url.pathname === '/catalog') {
-      return json(res, 200, publicInspirationCatalog(await currentCatalog()))
-    }
-    if (req.method === 'GET' && url.pathname === '/subscriptions') {
-      return json(res, 200, { subscriptions: await listSubscriptions() })
-    }
-    if (req.method === 'GET' && url.pathname === '/subscriptions/export') {
-      return json(res, 200, await exportSubscriptions())
-    }
-    if (req.method === 'POST' && url.pathname === '/subscriptions/import') {
-      try {
-        const body = JSON.parse(await readSmallBody(req, MAX_SUBSCRIPTION_IMPORT_BODY_BYTES)) as unknown
-        const entries = Array.isArray(body)
-          ? body
-          : (body !== null && typeof body === 'object' && Array.isArray((body as { subscriptions?: unknown }).subscriptions)
-            ? (body as { subscriptions: unknown[] }).subscriptions
-            : undefined)
-        if (entries === undefined) return jsonError(res, 400, 'invalid-import-payload')
-        const result = await importSubscriptions(getRequest(), entries)
-        return json(res, 200, {
-          result,
-          subscriptions: await listSubscriptions(),
-          catalog: publicInspirationCatalog(await currentCatalog()),
-        })
-      } catch (error) {
-        return jsonError(res, 400, message(error, 'subscription-import-failed'))
-      }
-    }
-    if (req.method === 'POST' && url.pathname === '/subscriptions/refresh-all') {
-      const results = await refreshAllSubscriptions(getRequest())
-      for (const result of results) {
-        if (!result.ok) continue
-        const current = (await listSubscriptions()).find(record => record.id === result.id)
-        if (current !== undefined) await pruneSourceImageCache(result.id, current.version.slice(0, 12))
-      }
-      return json(res, 200, {
-        results,
-        subscriptions: await listSubscriptions(),
-        catalog: publicInspirationCatalog(await currentCatalog()),
-      })
-    }
-    const subscriptionPrefetch = /^\/subscriptions\/(sub-[a-z0-9][a-z0-9-]{0,47})\/prefetch$/u.exec(url.pathname)
-    if (req.method === 'POST' && subscriptionPrefetch !== null) {
-      const id = subscriptionPrefetch[1]!
-      try {
-        const result = await prefetchSubscriptionImages(getRequest(), id)
-        return json(res, 200, result)
-      } catch (error) {
-        const code = message(error, 'subscription-prefetch-failed')
-        return jsonError(res, code === 'subscription-not-found' ? 404 : 502, code)
-      }
-    }
-    if (req.method === 'POST' && url.pathname === '/subscriptions') {
-      try {
-        const body = JSON.parse(await readSmallBody(req, MAX_SUBSCRIPTION_BODY_BYTES)) as Record<string, unknown>
-        const record = await createSubscription(getRequest(), {
-          label: body?.label,
-          url: body?.url,
-          imageBaseUrl: body?.imageBaseUrl,
-        })
-        return json(res, 200, { subscription: record, catalog: publicInspirationCatalog(await currentCatalog()) })
-      } catch (error) {
-        return jsonError(res, 400, message(error, 'subscription-add-failed'))
-      }
-    }
-    const subscriptionRefresh = /^\/subscriptions\/(sub-[a-z0-9][a-z0-9-]{0,47})\/refresh$/u.exec(url.pathname)
-    if (req.method === 'POST' && subscriptionRefresh !== null) {
-      const id = subscriptionRefresh[1]!
-      try {
-        const record = await refreshSubscription(getRequest(), id)
-        await pruneSourceImageCache(id, record.version.slice(0, 12))
-        return json(res, 200, { subscription: record, catalog: publicInspirationCatalog(await currentCatalog()) })
-      } catch (error) {
-        const code = message(error, 'subscription-refresh-failed')
-        return jsonError(res, code === 'subscription-not-found' ? 404 : 502, code)
-      }
-    }
-    const subscriptionMatch = /^\/subscriptions\/(sub-[a-z0-9][a-z0-9-]{0,47})$/u.exec(url.pathname)
-    if (req.method === 'DELETE' && subscriptionMatch !== null) {
-      const removed = await removeSubscription(subscriptionMatch[1]!)
-      if (!removed) return jsonError(res, 404, 'subscription-not-found')
-      return json(res, 200, { ok: true, catalog: publicInspirationCatalog(await currentCatalog()) })
+      return json(res, 200, publicInspirationCatalog(await mergedCatalog()))
     }
     if (req.method === 'GET' && url.pathname === '/character/catalog') {
       return json(res, 200, publicCharacterReferenceCatalog())
@@ -167,19 +119,26 @@ export function createInspirationRoute(deps: InspirationRouteDeps = {}) {
     if (req.method === 'POST' && url.pathname === '/refresh') {
       try {
         const refreshed = await fetchSnapshot(getRequest())
+        // 刷新目录时重置熔断记录，方便用户切代理后立即重试
+        hostFailures.clear()
         // Only the awesome-gpt-image-2 source is refreshable at runtime; the
         // handraw-style source is pinned to the bundled snapshot.
-        const pinned = BUNDLED_INSPIRATION_CATALOG.sources.filter(source => source.id === HANDDRAW_SOURCE_ID)
-        activeCatalog = { schemaVersion: 1, sources: [...refreshed.sources, ...pinned] }
-        return json(res, 200, publicInspirationCatalog(await currentCatalog()))
+        const handdraw = BUNDLED_INSPIRATION_CATALOG.sources.find(source => source.id === HANDDRAW_SOURCE_ID)
+        activeCatalog = { schemaVersion: 1, sources: [...refreshed.sources, ...(handdraw !== undefined ? [handdraw] : [])] }
+        return json(res, 200, publicInspirationCatalog(await mergedCatalog()))
       } catch (error) {
         return jsonError(res, 502, message(error, 'refresh-failed'))
       }
     }
     if (req.method === 'POST' && url.pathname === '/cache/clear') {
       diskCacheEpoch += 1
-      await clearDiskCache()
+      hostFailures.clear()
+      await cache.clear()
       return json(res, 200, { ok: true })
+    }
+    // ── 订阅源管理端点 ──────────────────────────────────────────────
+    if (url.pathname.startsWith('/subscriptions')) {
+      return serveSubscriptionApi(req, res, url, getRequest, mergedCatalog, cache)
     }
     const characterMatch = /^\/character\/(portrait|costume|pose)\/([a-zA-Z0-9_-]{1,120})\/(thumbnail|original|depth-thumbnail|depth-original)$/u.exec(url.pathname)
     if (req.method === 'GET' && characterMatch !== null) {
@@ -196,12 +155,8 @@ export function createInspirationRoute(deps: InspirationRouteDeps = {}) {
     const match = /^\/image\/([a-z0-9-]{1,80})\/([a-zA-Z0-9_-]{1,120})$/u.exec(url.pathname)
     if (req.method !== 'GET' || match === null) return jsonError(res, 404, 'not-found')
     const [, sourceId, caseId] = match
-    if (sourceId === undefined || caseId === undefined) return jsonError(res, 404, 'source-not-found')
-    const builtinSource = [INSPIRATION_SOURCE_ID, HANDDRAW_SOURCE_ID].includes(sourceId)
-    const subscriptionSource = !builtinSource && SUBSCRIPTION_ID_PATTERN.test(sourceId)
-    if (!builtinSource && !subscriptionSource) return jsonError(res, 404, 'source-not-found')
-    const imageCatalog = await currentCatalog()
-    let item = findInspirationCase(imageCatalog, sourceId, caseId)
+    if (sourceId === undefined || caseId === undefined || ![INSPIRATION_SOURCE_ID, HANDDRAW_SOURCE_ID].includes(sourceId)) return jsonError(res, 404, 'source-not-found')
+    let item = findInspirationCase(activeCatalog, sourceId, caseId)
     // A browser can retain a manually refreshed catalog across a plugin restart.
     // Resolve one unknown case against the fixed upstream source, then keep the
     // result in this process. Do not retry arbitrary misses indefinitely.
@@ -213,68 +168,82 @@ export function createInspirationRoute(deps: InspirationRouteDeps = {}) {
       } catch { /* best effort */ }
     }
     if (item === undefined) return jsonError(res, 404, 'case-not-found')
-    const source = imageCatalog.sources.find(candidate => candidate.id === sourceId)
-    const cacheKey = `${sourceId}_${source?.version.slice(0, 12) ?? ''}_${caseId}`
-    let result
-    if (subscriptionSource) {
-      // Subscription image paths are absolute http(s) URLs validated at parse time.
-      result = await serveRemoteImage(req, res, getRequest(), cacheKey, [item.imagePath])
-    } else {
-      result = await serveRemoteImage(req, res, getRequest(), cacheKey, imageUrls(source, item.imagePath))
-    }
+    const cacheKey = `${sourceId}_${caseId}`
+    const source = activeCatalog.sources.find(candidate => candidate.id === sourceId)
+    const result = await serveRemoteImage(req, res, getRequest(), cacheKey, imageUrls(source, item.imagePath))
     if (result.served) return
-    const failure = (result as { failure?: string }).failure
-    jsonError(res, 502, failure === undefined ? 'source-image-unavailable' : `source-image-unavailable: ${failure}`)
+    jsonError(res, 502, result.failure === undefined ? 'source-image-unavailable' : `source-image-unavailable: ${result.failure}`)
+  }
+
+  async function serveRemoteImage(
+    req: IncomingMessage,
+    res: ServerResponse,
+    request: typeof fetch,
+    cacheKey: string,
+    urls: readonly string[],
+  ): Promise<{ served: true } | { served: false; failure?: string }> {
+    const cached = await cache.read(cacheKey)
+    if (cached !== undefined) {
+      sendImage(req, res, 200, cached.data, cached.type)
+      return { served: true }
+    }
+    const requestEpoch = diskCacheEpoch
+    let lastFailure: string | undefined
+    // 展开候选 URL：原名在前，raw.githubusercontent.com 追加 ghproxy 镜像代理
+    const candidateUrls: string[] = []
+    for (const url of urls) {
+      candidateUrls.push(url)
+      if (url.includes('raw.githubusercontent.com')) {
+        candidateUrls.push(url.replace('https://raw.githubusercontent.com', 'https://mirror.ghproxy.com/https://raw.githubusercontent.com'))
+        candidateUrls.push(url.replace('https://raw.githubusercontent.com', 'https://ghproxy.com/https://raw.githubusercontent.com'))
+      }
+    }
+    for (const imageUrl of candidateUrls) {
+      const host = extractHost(imageUrl)
+      const failureState = host === undefined ? undefined : hostFailures.get(host)
+      if (failureState !== undefined && now() < failureState.openUntil) {
+        lastFailure = `${host}: skipped after repeated connection failures`
+        continue
+      }
+      try {
+        const upstream = await request(imageUrl, {
+          signal: AbortSignal.timeout(upstreamTimeoutMs),
+          redirect: 'error',
+          headers: { accept: 'image/avif,image/webp,image/png,image/jpeg' },
+        })
+        // 只要拿到 HTTP 响应即证明该域名可达，404/503 等单资源状态码不计入域名熔断
+        if (host !== undefined) hostFailures.delete(host)
+        if (!upstream.ok) continue
+        const type = upstream.headers.get('content-type')?.toLowerCase().split(';')[0] ?? ''
+        if (!['image/jpeg', 'image/png', 'image/webp'].includes(type)) continue
+        const declaredBytes = Number(upstream.headers.get('content-length') ?? '0')
+        if (Number.isFinite(declaredBytes) && declaredBytes > MAX_IMAGE_BYTES) continue
+        const body = await readLimitedStream(upstream, MAX_IMAGE_BYTES)
+        if (body === null || body.byteLength === 0) continue
+        if (requestEpoch === diskCacheEpoch) cache.write(cacheKey, type, body)
+        sendImage(req, res, 200, body, type)
+        return { served: true }
+      } catch (error) {
+        lastFailure = upstreamFailure(error, imageUrl)
+        if (host !== undefined) {
+          const nextCount = (hostFailures.get(host)?.consecutiveFailures ?? 0) + 1
+          hostFailures.set(host, {
+            consecutiveFailures: nextCount,
+            openUntil: nextCount >= hostFailureThreshold ? now() + hostFailureTtlMs : 0,
+          })
+        }
+      }
+    }
+    return { served: false, ...(lastFailure === undefined ? {} : { failure: lastFailure }) }
   }
 }
 
-async function serveRemoteImage(
-  req: IncomingMessage,
-  res: ServerResponse,
-  request: typeof fetch,
-  cacheKey: string,
-  urls: readonly string[],
-): Promise<{ served: true } | { served: false; failure?: string }> {
-  const cached = await readImageCache(cacheKey)
-  if (cached !== undefined) {
-    sendImage(req, res, 200, cached.data, cached.type)
-    return { served: true }
+function extractHost(rawUrl: string): string | undefined {
+  try {
+    return new URL(rawUrl).host
+  } catch {
+    return undefined
   }
-  const requestEpoch = diskCacheEpoch
-  let lastFailure: string | undefined
-  
-  // Expand URLs with GitHub proxies for raw.githubusercontent.com
-  const candidateUrls: string[] = []
-  for (const url of urls) {
-    candidateUrls.push(url)
-    if (url.includes('raw.githubusercontent.com')) {
-      candidateUrls.push(url.replace('https://raw.githubusercontent.com', 'https://mirror.ghproxy.com/https://raw.githubusercontent.com'))
-      candidateUrls.push(url.replace('https://raw.githubusercontent.com', 'https://ghproxy.com/https://raw.githubusercontent.com'))
-    }
-  }
-  
-  for (const imageUrl of candidateUrls) {
-    try {
-      const upstream = await request(imageUrl, {
-        signal: AbortSignal.timeout(12_000),
-        redirect: 'error',
-        headers: { accept: 'image/avif,image/webp,image/png,image/jpeg' },
-      })
-      if (!upstream.ok) continue
-      const type = upstream.headers.get('content-type')?.toLowerCase().split(';')[0] ?? ''
-      if (!['image/jpeg', 'image/png', 'image/webp'].includes(type)) continue
-      const declaredBytes = Number(upstream.headers.get('content-length') ?? '0')
-      if (Number.isFinite(declaredBytes) && declaredBytes > MAX_IMAGE_BYTES) continue
-      const body = await readLimitedStream(upstream, MAX_IMAGE_BYTES)
-      if (body === null || body.byteLength === 0) continue
-      if (requestEpoch === diskCacheEpoch) writeImageCache(cacheKey, type, body)
-      sendImage(req, res, 200, body, type)
-      return { served: true }
-    } catch (error) {
-      lastFailure = upstreamFailure(error, imageUrl)
-    }
-  }
-  return { served: false, ...(lastFailure === undefined ? {} : { failure: lastFailure }) }
 }
 
 /**
@@ -423,6 +392,115 @@ function jsonError(res: ServerResponse, status: number, error: string): void {
   json(res, status, { error })
 }
 
+const MAX_SUBSCRIPTION_BODY_BYTES = 16 * 1024
+const MAX_SUBSCRIPTION_IMPORT_BODY_BYTES = 128 * 1024
+const MAX_PREFETCH_IMAGES = 200
+
+/**
+ * 订阅源管理 HTTP 面：CRUD、导入导出、批量刷新、单源刷新、图片预缓存。
+ * 只处理 /subscriptions 前缀，其余路径交给主路由继续处理。
+ */
+async function serveSubscriptionApi(
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  getRequest: () => typeof fetch,
+  getMergedCatalog: () => Promise<ResolvedInspirationCatalog>,
+  cache: { read(key: string): Promise<{ type: string; data: Uint8Array } | undefined>; write(key: string, mimeType: string, data: Uint8Array): void },
+): Promise<void> {
+  const current = () => getRequest()
+
+  // GET /subscriptions — 列表
+  if (req.method === 'GET' && url.pathname === '/subscriptions') {
+    return json(res, 200, { subscriptions: await listSubscriptions() })
+  }
+  // GET /subscriptions/export — 导出
+  if (req.method === 'GET' && url.pathname === '/subscriptions/export') {
+    return json(res, 200, await exportSubscriptions())
+  }
+  // POST /subscriptions/import — 导入
+  if (req.method === 'POST' && url.pathname === '/subscriptions/import') {
+    try {
+      const body = JSON.parse(await readSmallBody(req, MAX_SUBSCRIPTION_IMPORT_BODY_BYTES)) as unknown
+      const entries = Array.isArray(body)
+        ? body
+        : (body !== null && typeof body === 'object' && Array.isArray((body as { subscriptions?: unknown }).subscriptions)
+          ? (body as { subscriptions: unknown[] }).subscriptions
+          : undefined)
+      if (entries === undefined) return jsonError(res, 400, 'invalid-import-payload')
+      const result = await importSubscriptions(current(), entries)
+      return json(res, 200, {
+        result,
+        subscriptions: await listSubscriptions(),
+        catalog: publicInspirationCatalog(await getMergedCatalog()),
+      })
+    } catch (error) {
+      return jsonError(res, 400, message(error, 'subscription-import-failed'))
+    }
+  }
+  // POST /subscriptions/refresh-all — 批量刷新
+  if (req.method === 'POST' && url.pathname === '/subscriptions/refresh-all') {
+    const results = await refreshAllSubscriptions(current())
+    for (const result of results) {
+      if (!result.ok) continue
+      const record = (await listSubscriptions()).find(item => item.id === result.id)
+      if (record !== undefined) await pruneSourceImageCache(result.id, record.version.slice(0, 12))
+    }
+    return json(res, 200, {
+      results,
+      subscriptions: await listSubscriptions(),
+      catalog: publicInspirationCatalog(await getMergedCatalog()),
+    })
+  }
+  // POST /subscriptions — 新增
+  if (req.method === 'POST' && url.pathname === '/subscriptions') {
+    try {
+      const body = JSON.parse(await readSmallBody(req, MAX_SUBSCRIPTION_BODY_BYTES)) as Record<string, unknown>
+      const record = await createSubscription(current(), {
+        label: body?.label,
+        url: body?.url,
+        imageBaseUrl: body?.imageBaseUrl,
+      })
+      return json(res, 200, { subscription: record, catalog: publicInspirationCatalog(await getMergedCatalog()) })
+    } catch (error) {
+      return jsonError(res, 400, message(error, 'subscription-add-failed'))
+    }
+  }
+  // POST /subscriptions/:id/refresh — 单源刷新
+  const refreshMatch = /^\/subscriptions\/(sub-[a-z0-9][a-z0-9-]{0,47})\/refresh$/u.exec(url.pathname)
+  if (req.method === 'POST' && refreshMatch !== null) {
+    const id = refreshMatch[1]!
+    try {
+      const record = await refreshSubscription(current(), id)
+      await pruneSourceImageCache(id, record.version.slice(0, 12))
+      return json(res, 200, { subscription: record, catalog: publicInspirationCatalog(await getMergedCatalog()) })
+    } catch (error) {
+      const code = message(error, 'subscription-refresh-failed')
+      return jsonError(res, code === 'subscription-not-found' ? 404 : 502, code)
+    }
+  }
+  // POST /subscriptions/:id/prefetch — 图片预缓存
+  const prefetchMatch = /^\/subscriptions\/(sub-[a-z0-9][a-z0-9-]{0,47})\/prefetch$/u.exec(url.pathname)
+  if (req.method === 'POST' && prefetchMatch !== null) {
+    const id = prefetchMatch[1]!
+    try {
+      const result = await prefetchSubscriptionImages(current(), id, cache)
+      return json(res, 200, result)
+    } catch (error) {
+      const code = message(error, 'subscription-prefetch-failed')
+      return jsonError(res, code === 'subscription-not-found' ? 404 : 502, code)
+    }
+  }
+  // DELETE /subscriptions/:id — 删除
+  const deleteMatch = /^\/subscriptions\/(sub-[a-z0-9][a-z0-9-]{0,47})$/u.exec(url.pathname)
+  if (req.method === 'DELETE' && deleteMatch !== null) {
+    const removed = await removeSubscription(deleteMatch[1]!)
+    if (!removed) return jsonError(res, 404, 'subscription-not-found')
+    return json(res, 200, { ok: true, catalog: publicInspirationCatalog(await getMergedCatalog()) })
+  }
+  return jsonError(res, 404, 'not-found')
+}
+
 /** Read a bounded JSON request body; throws on overflow or timeout. */
 async function readSmallBody(req: IncomingMessage, maxBytes: number): Promise<string> {
   const chunks: Buffer[] = []
@@ -436,133 +514,14 @@ async function readSmallBody(req: IncomingMessage, maxBytes: number): Promise<st
   return Buffer.concat(chunks).toString('utf8')
 }
 
-// ── 磁盘 LRU 缓存 (全异步非阻塞) ────────────────────────────────────
-// 缓存目录跟随 DSH 用户数据目录 (~/.dsh/cache/dsh-image-gen/inspiration/)
-// 读写不阻塞 Node.js 事件循环；Windows NTFS 默认不记录 atime，使用 mtime（修改时间）作为 FIFO 淘汰基准。
-
-const MIME_TO_EXT: Record<string, string> = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp' }
-const EXT_TO_MIME: Record<string, string> = { '.jpg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp' }
-
-async function getCacheDir(): Promise<string> {
-  const dir = join(resolveDshHome(), 'cache', 'dsh-image-gen', 'inspiration')
-  try {
-    await mkdir(dir, { recursive: true })
-    return dir
-  } catch {
-    return ''
-  }
-}
-
-async function readImageCache(key: string): Promise<{ type: string; data: Uint8Array } | undefined> {
-  const dir = await getCacheDir()
-  if (!dir) return undefined
-  try {
-    for (const ext of Object.keys(EXT_TO_MIME)) {
-      const file = join(dir, `${key}${ext}`)
-      try {
-        const data = await readFile(file)
-        if (data.byteLength < 64) continue
-        return { type: EXT_TO_MIME[ext]!, data: new Uint8Array(data.buffer, data.byteOffset, data.byteLength) }
-      } catch { /* best effort */ }
-    }
-  } catch { /* best effort */ }
-  return undefined
-}
-
-let cacheWriteChain: Promise<void> = Promise.resolve()
-
-export function drainCacheWrites(): Promise<void> {
-  return cacheWriteChain
-}
-
-function writeImageCache(key: string, mimeType: string, data: Uint8Array): void {
-  const ext = MIME_TO_EXT[mimeType]
-  if (ext === undefined || data.byteLength < 64) return
-  // 串行队列异步落盘，吞掉全部错误，绝不触发 unhandledRejection 搞崩宿主进程
-  cacheWriteChain = cacheWriteChain.then(async () => {
-    try {
-      const dir = await getCacheDir()
-      if (!dir) return
-      await writeFile(join(dir, `${key}${ext}`), data)
-      await trimImageCache(dir)
-    } catch { /* best effort */ }
-  }).catch(() => {})
-}
-
-/** 淘汰算法：超标时删除最早写入的文件 (基于真实 mtime) */
-async function trimImageCache(dir: string): Promise<void> {
-  try {
-    const names = await readdir(dir)
-    const validNames = names.filter(name => /\.(jpg|png|webp)$/i.test(name))
-    const entries = await Promise.all(
-      validNames.map(async name => {
-        const full = join(dir, name)
-        try {
-          const s = await stat(full)
-          return { path: full, size: s.size, mtime: s.mtimeMs }
-        } catch {
-          return { path: full, size: 0, mtime: 0 }
-        }
-      })
-    )
-    const totalBytes = entries.reduce((sum, entry) => sum + entry.size, 0)
-    if (totalBytes <= CACHE_MAX_BYTES) return
-    // 按修改时间升序排列，优先淘汰最早写入的
-    entries.sort((a, b) => a.mtime - b.mtime)
-    let remaining = totalBytes
-    for (const entry of entries) {
-      if (remaining <= CACHE_MAX_BYTES) break
-      try { await unlink(entry.path) } catch { /* best effort */ }
-      remaining -= entry.size
-    }
-  } catch { /* best effort */ }
-}
-
-/** 清理全部已缓存的图片文件 */
-async function clearDiskCache(): Promise<void> {
-  try {
-    const dir = await getCacheDir()
-    if (!dir) return
-    const names = await readdir(dir)
-    const valid = names.filter(name => /\.(jpg|png|webp)$/i.test(name))
-    await Promise.all(valid.map(name => unlink(join(dir, name)).catch(() => {})))
-  } catch { /* best effort */ }
-}
-
 /**
- * Drop cached images for one subscription whose version no longer matches the
- * current snapshot. A refreshed subscription usually keeps the same case IDs
- * but may serve different image bytes; the version tag in the cache key lets
- * stale entries be removed without touching other sources.
- */
-async function pruneSourceImageCache(sourceId: string, keepVersion: string): Promise<void> {
-  try {
-    const dir = await getCacheDir()
-    if (!dir) return
-    const names = await readdir(dir)
-    const prefix = `${sourceId}_`
-    const suffix = `_`
-    const stale = names.filter(name => {
-      if (!name.startsWith(prefix) || !/\.(jpg|png|webp)$/i.test(name)) return false
-      // Cache key shape: `${sourceId}_${version12}_${caseId}.ext`
-      const rest = name.slice(prefix.length)
-      const version = rest.slice(0, rest.indexOf('_') >= 0 ? rest.indexOf('_') : suffix.length)
-      return version.length > 0 && version !== keepVersion
-    })
-    await Promise.all(stale.map(name => unlink(join(dir, name)).catch(() => {})))
-  } catch { /* best effort */ }
-}
-
-/**
- * Download every image of one subscription into the local disk cache so the
- * gallery keeps working offline and avoids re-fetching on each scroll. Each
- * image is fetched through the same response rules as a normal request; a
- * failure on one image is counted, never thrown, and the call is bounded by
- * the number of cases so it cannot run away on a huge source.
+ * 预缓存单个订阅源的全部图片到磁盘缓存（上限 MAX_PREFETCH_IMAGES 张）。
+ * 用独立 fetch 逐张下载，写盘走同一磁盘 LRU；失败只是计数，不会中止整个任务。
  */
 async function prefetchSubscriptionImages(
   request: typeof fetch,
   sourceId: string,
+  cache: { read(key: string): Promise<{ type: string; data: Uint8Array } | undefined>; write(key: string, mimeType: string, data: Uint8Array): void },
 ): Promise<{ sourceId: string; total: number; cached: number; failed: number }> {
   const subscriptions = await listSubscriptions()
   const record = subscriptions.find(item => item.id === sourceId)
@@ -575,7 +534,8 @@ async function prefetchSubscriptionImages(
   let failed = 0
   for (const item of cases) {
     const cacheKey = `${sourceId}_${version}_${item.id}`
-    if (await readImageCache(cacheKey) !== undefined) {
+    const hit = await cache.read(cacheKey)
+    if (hit !== undefined) {
       cached += 1
       continue
     }
@@ -604,12 +564,246 @@ async function prefetchSubscriptionImages(
         failed += 1
         continue
       }
-      writeImageCache(cacheKey, type, body)
+      cache.write(cacheKey, type, body)
       cached += 1
     } catch {
       failed += 1
     }
   }
-  await cacheWriteChain
   return { sourceId, total: cases.length, cached, failed }
+}
+
+/**
+ * 删除某个订阅源在指定版本之前写入的磁盘缓存（源刷新后旧版本图失效）。
+ * 新路由的盘缓存是文件系统 LRU，直接按前缀清理旧文件即可。
+ */
+async function pruneSourceImageCache(sourceId: string, keepVersion: string): Promise<void> {
+  try {
+    const dir = await getCacheDir()
+    if (!dir) return
+    const names = await readdir(dir)
+    const prefix = `${sourceId}_`
+    const stale = names.filter(name => {
+      if (!name.startsWith(prefix) || !/\.(jpg|png|webp)$/i.test(name)) return false
+      const rest = name.slice(prefix.length)
+      const version = rest.slice(0, rest.indexOf('_') >= 0 ? rest.indexOf('_') : rest.length)
+      return version.length > 0 && version !== keepVersion
+    })
+    if (stale.length === 0) return
+    await Promise.all(stale.map(name => unlink(join(dir, name)).catch(() => {})))
+  } catch { /* best effort */ }
+}
+
+// ── 磁盘 LRU 缓存 (内存索引 + O(1) 淘汰 + 全异步非阻塞) ────────────
+// 缓存目录跟随 DSH 用户数据目录 (~/.dsh/cache/dsh-image-gen/inspiration/)
+// 首次访问时扫描一次目录并按 mtime 建好内存 LRU Map，后续读写不再全量扫描目录。
+
+const MIME_TO_EXT: Record<string, string> = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp' }
+const EXT_TO_MIME: Record<string, string> = { '.jpg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp' }
+
+interface CacheEntry {
+  fileName: string
+  size: number
+  mimeType: string
+  lastUtimeMs: number
+}
+
+const activeWriteChains = new Set<Promise<void>>()
+
+/** 等待所有路由实例当前已入队的磁盘写入与清理任务结束 */
+export async function drainCacheWrites(): Promise<void> {
+  while (activeWriteChains.size > 0) {
+    await Promise.allSettled(Array.from(activeWriteChains))
+  }
+}
+
+async function getCacheDir(): Promise<string> {
+  const dir = join(resolveDshHome(), 'cache', 'dsh-image-gen', 'inspiration')
+  try {
+    await mkdir(dir, { recursive: true })
+    return dir
+  } catch {
+    return ''
+  }
+}
+
+function createDiskImageCache(maxBytes: number, now: () => number) {
+  // JS Map 迭代顺序即 LRU 顺序：队首最久未用，队尾最近使用
+  const entries = new Map<string, CacheEntry>()
+  let totalBytes = 0
+  let indexedDir: string | undefined
+  let indexingDir: string | undefined
+  let indexPromise: Promise<void> | undefined
+  let writeChain: Promise<void> = Promise.resolve()
+
+  function enqueue(task: () => Promise<void>): Promise<void> {
+    let tracked: Promise<void>
+    tracked = writeChain.then(task).catch(() => {}).finally(() => {
+      activeWriteChains.delete(tracked)
+    })
+    writeChain = tracked
+    activeWriteChains.add(tracked)
+    return tracked
+  }
+
+  async function ensureIndex(dir: string): Promise<void> {
+    if (indexedDir === dir) return
+    if (indexPromise !== undefined && indexingDir === dir) {
+      await indexPromise
+      return
+    }
+    if (indexPromise !== undefined) {
+      await indexPromise
+      if (indexedDir === dir) return
+    }
+    entries.clear()
+    totalBytes = 0
+    indexedDir = undefined
+    indexingDir = dir
+    let pending: Promise<void> | undefined
+    pending = (async () => {
+      try {
+        const names = await readdir(dir)
+        const validNames = names.filter(name => /\.(jpg|png|webp)$/i.test(name))
+        const scanned = await Promise.all(
+          validNames.map(async name => {
+            const extMatch = /\.(jpg|png|webp)$/i.exec(name)
+            if (extMatch === null) return undefined
+            const ext = extMatch[0].toLowerCase()
+            const mimeType = EXT_TO_MIME[ext]
+            if (mimeType === undefined) return undefined
+            try {
+              const s = await stat(join(dir, name))
+              if (!s.isFile()) return undefined
+              return {
+                key: name.slice(0, -ext.length),
+                fileName: name,
+                size: s.size,
+                mimeType,
+                mtimeMs: s.mtimeMs,
+              }
+            } catch {
+              return undefined
+            }
+          }),
+        )
+        scanned.sort((a, b) => (a?.mtimeMs ?? 0) - (b?.mtimeMs ?? 0))
+        for (const item of scanned) {
+          if (item === undefined) continue
+          const existing = entries.get(item.key)
+          if (existing !== undefined) {
+            totalBytes = Math.max(0, totalBytes - existing.size)
+            entries.delete(item.key)
+          }
+          entries.set(item.key, {
+            fileName: item.fileName,
+            size: item.size,
+            mimeType: item.mimeType,
+            lastUtimeMs: item.mtimeMs,
+          })
+          totalBytes += item.size
+        }
+        indexedDir = dir
+      } catch {
+        // 保持 indexedDir 为空，下次访问时重试
+      } finally {
+        if (indexPromise === pending) {
+          indexPromise = undefined
+          indexingDir = undefined
+        }
+      }
+    })()
+    indexPromise = pending
+    await pending
+  }
+
+  async function read(key: string): Promise<{ type: string; data: Uint8Array } | undefined> {
+    const dir = await getCacheDir()
+    if (!dir) return undefined
+    await ensureIndex(dir)
+    const entry = entries.get(key)
+    if (entry === undefined) return undefined
+    const file = join(dir, entry.fileName)
+    try {
+      const data = await readFile(file)
+      if (data.byteLength < 64) {
+        if (entries.get(key) === entry) {
+          entries.delete(key)
+          totalBytes = Math.max(0, totalBytes - entry.size)
+        }
+        return undefined
+      }
+      // 仅当并发 clear 未重置该条目时提升至 MRU，避免把已删除条目写回索引
+      if (entries.get(key) === entry) {
+        entries.delete(key)
+        entries.set(key, entry)
+        const currentMs = now()
+        // 节流回写 mtime：重启重建索引时保留真实 LRU 顺序，同时避免每次读都触发磁盘元数据写
+        if (currentMs - entry.lastUtimeMs >= UTIME_TOUCH_INTERVAL_MS) {
+          entry.lastUtimeMs = currentMs
+          const ts = new Date(currentMs)
+          void utimes(file, ts, ts).catch(() => {})
+        }
+      }
+      return { type: entry.mimeType, data: new Uint8Array(data.buffer, data.byteOffset, data.byteLength) }
+    } catch {
+      if (entries.get(key) === entry) {
+        entries.delete(key)
+        totalBytes = Math.max(0, totalBytes - entry.size)
+      }
+      return undefined
+    }
+  }
+
+  function write(key: string, mimeType: string, data: Uint8Array): void {
+    const ext = MIME_TO_EXT[mimeType]
+    if (ext === undefined || data.byteLength < 64 || data.byteLength > maxBytes) return
+    void enqueue(async () => {
+      const dir = await getCacheDir()
+      if (!dir) return
+      await ensureIndex(dir)
+      const fileName = `${key}${ext}`
+      await writeFile(join(dir, fileName), data)
+      const existing = entries.get(key)
+      if (existing !== undefined) {
+        totalBytes = Math.max(0, totalBytes - existing.size)
+        if (existing.fileName !== fileName) {
+          await unlink(join(dir, existing.fileName)).catch(() => {})
+        }
+        entries.delete(key)
+      }
+      entries.set(key, {
+        fileName,
+        size: data.byteLength,
+        mimeType,
+        lastUtimeMs: now(),
+      })
+      totalBytes += data.byteLength
+      // O(k) 淘汰：仅从 Map 头部移除最久未访问条目，不再全量扫描目录
+      for (const [oldestKey, oldest] of entries) {
+        if (totalBytes <= maxBytes) break
+        if (oldestKey === key) continue
+        entries.delete(oldestKey)
+        totalBytes = Math.max(0, totalBytes - oldest.size)
+        await unlink(join(dir, oldest.fileName)).catch(() => {})
+      }
+    })
+  }
+
+  async function clear(): Promise<void> {
+    await enqueue(async () => {
+      const dir = await getCacheDir()
+      if (!dir) return
+      try {
+        const names = await readdir(dir)
+        const valid = names.filter(name => /\.(jpg|png|webp)$/i.test(name))
+        await Promise.all(valid.map(name => unlink(join(dir, name)).catch(() => {})))
+      } catch { /* best effort */ }
+      entries.clear()
+      totalBytes = 0
+      indexedDir = dir
+    })
+  }
+
+  return { read, write, clear }
 }

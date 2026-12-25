@@ -1,12 +1,12 @@
 import { createServer, type Server } from 'node:http'
-import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import type { AddressInfo } from 'node:net'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { BUNDLED_INSPIRATION_CATALOG, findInspirationCase, parseInspirationSnapshot, publicInspirationCatalog, searchInspirationCases } from '../src/inspiration.js'
-import { createInspirationRoute, drainCacheWrites } from '../src/inspiration-route.js'
-import { drainSubscriptionWrites, mergeSubscriptionSources, parseSubscriptionDocument } from '../src/inspiration-subscriptions.js'
+import { createInspirationRoute, drainCacheWrites, type InspirationRouteDeps } from '../src/inspiration-route.js'
+import { CHARACTER_REFERENCE_CATALOG } from '../src/character-reference.js'
 import { resolveActiveCatalog } from '../src/client/inspiration-view.js'
 
 describe('inspiration snapshot contract', () => {
@@ -55,13 +55,16 @@ describe('inspiration HTTP route', () => {
     server = undefined
   })
 
-  async function start(fetchMock?: typeof fetch): Promise<string> {
+  async function start(fetchMock?: typeof fetch, extraDeps: Omit<InspirationRouteDeps, 'fetch'> = {}): Promise<string> {
     // 每个测试用独立临时目录，避免磁盘缓存干扰断言
     tmpHome = mkdtempSync(join(tmpdir(), 'dsh-ig-test-'))
     process.env.USERPROFILE = tmpHome
     process.env.HOME = tmpHome
     process.env.DSH_HOME = join(tmpHome, '.dsh')
-    const route = createInspirationRoute(fetchMock === undefined ? {} : { fetch: fetchMock })
+    const route = createInspirationRoute({
+      ...(fetchMock === undefined ? {} : { fetch: fetchMock }),
+      ...extraDeps,
+    })
     server = createServer((req, res) => { void route(req, res) })
     await new Promise<void>(resolve => server!.listen(0, '127.0.0.1', resolve))
     const address = server.address() as AddressInfo
@@ -257,6 +260,159 @@ describe('inspiration HTTP route', () => {
     const files = existsSync(cacheDir) ? readdirSync(cacheDir).filter(name => /\.(jpg|png|webp)$/i.test(name)) : []
     expect(files).toHaveLength(0)
   })
+
+  it('evicts the least recently used cached image instead of FIFO write order', async () => {
+    const dummyImage = new Uint8Array(128).fill(7)
+    const upstream = vi.fn<typeof fetch>(async () => new Response(dummyImage, {
+      status: 200,
+      headers: { 'content-type': 'image/jpeg', 'content-length': '128' },
+    }))
+    const url = await start(upstream, { cacheMaxBytes: 300 })
+    const [a, b, c] = BUNDLED_INSPIRATION_CATALOG.sources[0]!.cases.slice(0, 3)
+
+    // Write A and B (256 bytes <= 300)
+    await fetch(`${url}/image/awesome-gpt-image-2/${a!.id}`, { headers: { origin: url } })
+    await drainCacheWrites()
+    await fetch(`${url}/image/awesome-gpt-image-2/${b!.id}`, { headers: { origin: url } })
+    await drainCacheWrites()
+    expect(upstream).toHaveBeenCalledTimes(2)
+
+    // Read A again -> promotes A to MRU, B becomes LRU
+    const hitA = await fetch(`${url}/image/awesome-gpt-image-2/${a!.id}`, { headers: { origin: url } })
+    expect(hitA.status).toBe(200)
+    expect(upstream).toHaveBeenCalledTimes(2)
+
+    // Write C (384 bytes > 300) -> must evict B and keep A & C
+    await fetch(`${url}/image/awesome-gpt-image-2/${c!.id}`, { headers: { origin: url } })
+    await drainCacheWrites()
+    expect(upstream).toHaveBeenCalledTimes(3)
+
+    // A stays cached; B must be refetched
+    const stillA = await fetch(`${url}/image/awesome-gpt-image-2/${a!.id}`, { headers: { origin: url } })
+    expect(stillA.status).toBe(200)
+    expect(upstream).toHaveBeenCalledTimes(3)
+
+    const refetchedB = await fetch(`${url}/image/awesome-gpt-image-2/${b!.id}`, { headers: { origin: url } })
+    expect(refetchedB.status).toBe(200)
+    expect(upstream).toHaveBeenCalledTimes(4)
+  })
+
+  it('hydrates pre-existing disk cache files and accounts for them during eviction', async () => {
+    tmpHome = mkdtempSync(join(tmpdir(), 'dsh-ig-test-'))
+    process.env.USERPROFILE = tmpHome
+    process.env.HOME = tmpHome
+    process.env.DSH_HOME = join(tmpHome, '.dsh')
+    const cacheDir = join(tmpHome, '.dsh', 'cache', 'dsh-image-gen', 'inspiration')
+    mkdirSync(cacheDir, { recursive: true })
+    const [a, b, c] = BUNDLED_INSPIRATION_CATALOG.sources[0]!.cases.slice(0, 3)
+    const fileA = join(cacheDir, `awesome-gpt-image-2_${a!.id}.jpg`)
+    const fileB = join(cacheDir, `awesome-gpt-image-2_${b!.id}.jpg`)
+    writeFileSync(fileA, new Uint8Array(128).fill(1))
+    writeFileSync(fileB, new Uint8Array(128).fill(2))
+    utimesSync(fileA, new Date(1_700_000_000_000), new Date(1_700_000_000_000))
+    utimesSync(fileB, new Date(1_700_000_005_000), new Date(1_700_000_005_000))
+
+    const upstream = vi.fn<typeof fetch>(async () => new Response(new Uint8Array(128).fill(3), {
+      status: 200,
+      headers: { 'content-type': 'image/jpeg', 'content-length': '128' },
+    }))
+    const route = createInspirationRoute({ fetch: upstream, cacheMaxBytes: 300 })
+    server = createServer((req, res) => { void route(req, res) })
+    await new Promise<void>(resolve => server!.listen(0, '127.0.0.1', resolve))
+    const address = server.address() as AddressInfo
+    const url = `http://127.0.0.1:${String(address.port)}`
+
+    // Cold read A hits disk and promotes A ahead of B
+    const hitA = await fetch(`${url}/image/awesome-gpt-image-2/${a!.id}`, { headers: { origin: url } })
+    expect(hitA.status).toBe(200)
+    expect(upstream).not.toHaveBeenCalled()
+
+    // Writing C evicts B (pre-existing older-accessed file) instead of A
+    await fetch(`${url}/image/awesome-gpt-image-2/${c!.id}`, { headers: { origin: url } })
+    await drainCacheWrites()
+    expect(existsSync(fileA)).toBe(true)
+    expect(existsSync(fileB)).toBe(false)
+    expect(upstream).toHaveBeenCalledTimes(1)
+  })
+
+  it('trips host circuit breaker on repeated connection errors and recovers after TTL', async () => {
+    let clock = 1_000_000
+    let shouldFail = true
+    const upstream = vi.fn<typeof fetch>(async () => {
+      if (shouldFail) throw new TypeError('fetch failed')
+      return new Response(new Uint8Array(128).fill(9), {
+        status: 200,
+        headers: { 'content-type': 'image/webp', 'content-length': '128' },
+      })
+    })
+    const url = await start(upstream, {
+      hostFailureThreshold: 3,
+      hostFailureTtlMs: 60_000,
+      now: () => clock,
+    })
+    const charadbIds = CHARACTER_REFERENCE_CATALOG.items
+      .filter(item => item.kind === 'costume' && item.id.startsWith('charadb-'))
+      .slice(0, 4)
+      .map(item => item.id)
+    expect(charadbIds).toHaveLength(4)
+
+    for (const id of charadbIds.slice(0, 3)) {
+      const res = await fetch(`${url}/character/costume/${id}/thumbnail`, { headers: { origin: url } })
+      expect(res.status).toBe(502)
+    }
+    expect(upstream).toHaveBeenCalledTimes(3)
+
+    // 4th request fails fast without calling upstream while breaker is open
+    const fastFail = await fetch(`${url}/character/costume/${charadbIds[3]}/thumbnail`, { headers: { origin: url } })
+    expect(fastFail.status).toBe(502)
+    expect(upstream).toHaveBeenCalledTimes(3)
+
+    // After TTL elapses, a probe request succeeds and clears the breaker
+    clock += 60_001
+    shouldFail = false
+    const recovered = await fetch(`${url}/character/costume/${charadbIds[3]}/thumbnail`, { headers: { origin: url } })
+    expect(recovered.status).toBe(200)
+    expect(upstream).toHaveBeenCalledTimes(4)
+  })
+
+  it('skips a tripped primary mirror immediately without breaking on HTTP 503', async () => {
+    let clock = 2_000_000
+    const [first, second, third] = BUNDLED_INSPIRATION_CATALOG.sources[0]!.cases.slice(0, 3)
+
+    // Case 1: HTTP 503 does NOT trip host circuit breaker
+    const upstream503 = vi.fn<typeof fetch>(async input => {
+      if (String(input).startsWith('https://cdn.jsdelivr.net/')) return new Response(null, { status: 503 })
+      return new Response(new Uint8Array(128).fill(5), { status: 200, headers: { 'content-type': 'image/jpeg' } })
+    })
+    const url503 = await start(upstream503, { hostFailureThreshold: 1, hostFailureTtlMs: 60_000, now: () => clock })
+    expect((await fetch(`${url503}/image/awesome-gpt-image-2/${first!.id}`, { headers: { origin: url503 } })).status).toBe(200)
+    expect((await fetch(`${url503}/image/awesome-gpt-image-2/${second!.id}`, { headers: { origin: url503 } })).status).toBe(200)
+    const jsdelivr503Calls = upstream503.mock.calls.filter(([input]) => String(input).startsWith('https://cdn.jsdelivr.net/'))
+    expect(jsdelivr503Calls).toHaveLength(2)
+
+    await drainCacheWrites()
+    await new Promise<void>(resolve => server!.close(() => resolve()))
+    server = undefined
+    rmSync(tmpHome!, { recursive: true, force: true })
+    tmpHome = undefined
+
+    // Case 2: network error trips primary mirror and subsequent requests jump straight to fallback
+    const upstreamNet = vi.fn<typeof fetch>(async input => {
+      if (String(input).startsWith('https://cdn.jsdelivr.net/')) throw new TypeError('connect ETIMEDOUT')
+      return new Response(new Uint8Array(128).fill(6), { status: 200, headers: { 'content-type': 'image/jpeg' } })
+    })
+    const urlNet = await start(upstreamNet, { hostFailureThreshold: 1, hostFailureTtlMs: 60_000, now: () => clock })
+    expect((await fetch(`${urlNet}/image/awesome-gpt-image-2/${first!.id}`, { headers: { origin: urlNet } })).status).toBe(200)
+    expect((await fetch(`${urlNet}/image/awesome-gpt-image-2/${third!.id}`, { headers: { origin: urlNet } })).status).toBe(200)
+    const jsdelivrNetCalls = upstreamNet.mock.calls.filter(([input]) => String(input).startsWith('https://cdn.jsdelivr.net/'))
+    expect(jsdelivrNetCalls).toHaveLength(1)
+
+    // /cache/clear resets breaker so primary host is probed again immediately
+    await fetch(`${urlNet}/cache/clear`, { method: 'POST', headers: { origin: urlNet } })
+    expect((await fetch(`${urlNet}/image/awesome-gpt-image-2/${second!.id}`, { headers: { origin: urlNet } })).status).toBe(200)
+    const jsdelivrAfterClear = upstreamNet.mock.calls.filter(([input]) => String(input).startsWith('https://cdn.jsdelivr.net/'))
+    expect(jsdelivrAfterClear).toHaveLength(2)
+  })
 })
 
 describe('resolveActiveCatalog cache arbitration', () => {
@@ -309,29 +465,13 @@ describe('resolveActiveCatalog cache arbitration', () => {
     expect(resolveActiveCatalog(baseCatalog, undefined)).toBe(baseCatalog)
     expect(resolveActiveCatalog(undefined, undefined)).toBeUndefined()
   })
-
-  it('keeps bundled-only sources when a cached refresh replaces the refreshable source', () => {
-    // 旧版本前端刷新过后保存的缓存只有可刷新的源
-    const cached = {
-      schemaVersion: 1 as const,
-      sources: baseCatalog.sources
-        .filter(source => source.id === 'awesome-gpt-image-2')
-        .map(source => ({ ...source, version: 'v-refreshed', updatedAt: '2027-01-01T00:00:00Z' })),
-    }
-    const result = resolveActiveCatalog(baseCatalog, cached)!
-    expect(result.sources.map(source => source.id)).toEqual(['awesome-gpt-image-2', 'handraw-style'])
-    // 可刷新的源用缓存的更新版本
-    expect(result.sources[0]?.version).toBe('v-refreshed')
-    // 固定源保留随插件发布的快照
-    expect(result.sources[1]).toBe(baseCatalog.sources[1])
-  })
 })
 
 describe('searchInspirationCases', () => {
   it('matches prompts, categories, and tags across both bundled libraries', () => {
-    const result = searchInspirationCases(BUNDLED_INSPIRATION_CATALOG, { query: '信息图', category: '排版' })
+    const result = searchInspirationCases(BUNDLED_INSPIRATION_CATALOG, { query: '信息图', category: '排版 · 信息图' })
     expect(result.total).toBeGreaterThan(0)
-    for (const hit of result.hits) expect(hit.category).toBe('排版')
+    for (const hit of result.hits) expect(hit.category).toBe('排版 · 信息图')
     const english = searchInspirationCases(BUNDLED_INSPIRATION_CATALOG, { query: 'logo' })
     expect(english.total).toBeGreaterThan(0)
     expect(english.hits.some(hit => hit.sourceId === 'awesome-gpt-image-2')).toBe(true)
@@ -342,292 +482,7 @@ describe('searchInspirationCases', () => {
     expect(handdraw.hits).toHaveLength(3)
     expect(handdraw.total).toBeGreaterThanOrEqual(435)
     expect(searchInspirationCases(BUNDLED_INSPIRATION_CATALOG, { query: '', limit: 99 }).hits.length).toBeLessThanOrEqual(20)
-    const exact = searchInspirationCases(BUNDLED_INSPIRATION_CATALOG, { query: '', category: '单色' })
-    expect(exact.hits.every(hit => hit.category === '单色')).toBe(true)
-  })
-})
-
-describe('inspiration subscriptions', () => {
-  let server: Server | undefined
-  let tmpHome: string | undefined
-  const savedDshHome = process.env.DSH_HOME
-
-  afterEach(async () => {
-    vi.restoreAllMocks()
-    await drainSubscriptionWrites()
-    if (savedDshHome === undefined) delete process.env.DSH_HOME
-    else process.env.DSH_HOME = savedDshHome
-    if (tmpHome !== undefined) {
-      try { rmSync(tmpHome, { recursive: true, force: true }) } catch {}
-      tmpHome = undefined
-    }
-    if (server !== undefined) {
-      await new Promise<void>(resolve => server!.close(() => resolve()))
-      server = undefined
-    }
-  })
-
-  async function start(fetchMock?: typeof fetch): Promise<string> {
-    tmpHome = mkdtempSync(join(tmpdir(), 'dsh-ig-sub-'))
-    process.env.DSH_HOME = join(tmpHome, '.dsh')
-    const route = createInspirationRoute(fetchMock === undefined ? {} : { fetch: fetchMock })
-    server = createServer((req, res) => { void route(req, res) })
-    await new Promise<void>(resolve => server!.listen(0, '127.0.0.1', resolve))
-    const address = server.address() as AddressInfo
-    return `http://127.0.0.1:${String(address.port)}`
-  }
-
-  const snapshot = {
-    repository: 'https://example.com/prompts',
-    categories: ['Art'],
-    styles: ['Watercolor'],
-    scenes: ['Nature'],
-    cases: [
-      { id: 'c1', title: 'Wash', image: 'https://cdn.example.com/a.jpg', prompt: 'watercolor wash', category: 'Art', styles: ['Watercolor'], scenes: ['Nature'], featured: true },
-      { id: 'c2', title: 'Ink', image: '/images/b.png', prompt: 'ink sketch', category: 'Art' },
-    ],
-  }
-
-  it('parses a subscription document, resolves relative images, and drops invalid cases', () => {
-    const source = parseSubscriptionDocument(snapshot, {
-      id: 'sub-demo', label: 'Demo', url: 'https://example.com/prompts.snapshot.json', imageBaseUrl: 'https://img.example.com',
-    }, 'v1')
-    expect(source.id).toBe('sub-demo')
-    expect(source.categories).toEqual(['Art'])
-    expect(source.cases.map(item => item.id)).toEqual(['c1', 'c2'])
-    expect(source.cases[0]?.imagePath).toBe('https://cdn.example.com/a.jpg')
-    expect(source.cases[1]?.imagePath).toBe('https://img.example.com/images/b.png')
-  })
-
-  it('adds, lists, refreshes, and removes a subscription over HTTP', async () => {
-    let body = JSON.stringify(snapshot)
-    const upstream = vi.fn<typeof fetch>(async () => new Response(body, { status: 200, headers: { 'content-type': 'application/json' } }))
-    const url = await start(upstream)
-
-    const added = await fetch(`${url}/subscriptions`, {
-      method: 'POST',
-      headers: { origin: url, 'content-type': 'application/json' },
-      body: JSON.stringify({ label: 'My Library', url: 'https://example.com/prompts.snapshot.json', imageBaseUrl: 'https://img.example.com' }),
-    })
-    expect(added.status).toBe(200)
-    const addedBody = await added.json() as { subscription: { id: string; cases: number }; catalog: { sources: { id: string; cases: unknown[] }[] } }
-    expect(addedBody.subscription.id).toBe('sub-my-library')
-    expect(addedBody.subscription.cases).toBe(2)
-    // subscriptions are merged into one virtual source
-    expect(addedBody.catalog.sources.map(source => source.id)).toContain('sub-merged')
-    const merged = addedBody.catalog.sources.find(source => source.id === 'sub-merged')
-    expect(merged?.cases).toHaveLength(2)
-
-    const listed = await fetch(`${url}/subscriptions`, { headers: { origin: url } })
-    expect((await listed.json() as { subscriptions: unknown[] }).subscriptions).toHaveLength(1)
-
-    const catalog = await fetch(`${url}/catalog`, { headers: { origin: url } })
-    const catalogBody = await catalog.json() as { sources: { id: string; cases: unknown[] }[] }
-    const mergedSource = catalogBody.sources.find(source => source.id === 'sub-merged')
-    expect(mergedSource?.cases).toHaveLength(2)
-    // public catalog must not leak image paths or resolved image URLs
-    expect(mergedSource?.cases[0]).not.toHaveProperty('imagePath')
-
-    body = JSON.stringify({ ...snapshot, cases: [...snapshot.cases, { id: 'c3', title: 'New', image: 'https://cdn.example.com/c.jpg', prompt: 'new prompt', category: 'Art' }] })
-    const refreshed = await fetch(`${url}/subscriptions/sub-my-library/refresh`, { method: 'POST', headers: { origin: url } })
-    expect(refreshed.status).toBe(200)
-    expect((await refreshed.json() as { subscription: { cases: number } }).subscription.cases).toBe(3)
-
-    const removed = await fetch(`${url}/subscriptions/sub-my-library`, { method: 'DELETE', headers: { origin: url } })
-    expect(removed.status).toBe(200)
-    const after = await fetch(`${url}/catalog`, { headers: { origin: url } })
-    expect((await after.json() as { sources: { id: string }[] }).sources.map(source => source.id)).not.toContain('sub-my-library')
-  })
-
-  it('proxies subscription images through the validated absolute URL', async () => {
-    const image = new Uint8Array(128).fill(7)
-    const upstream = vi.fn<typeof fetch>(async (input) => {
-      if (String(input).endsWith('.json')) {
-        return new Response(JSON.stringify(snapshot), { status: 200, headers: { 'content-type': 'application/json' } })
-      }
-      return new Response(image, { status: 200, headers: { 'content-type': 'image/jpeg', 'content-length': '128' } })
-    })
-    const url = await start(upstream)
-    await fetch(`${url}/subscriptions`, {
-      method: 'POST', headers: { origin: url, 'content-type': 'application/json' },
-      body: JSON.stringify({ label: 'Img', url: 'https://example.com/prompts.snapshot.json' }),
-    })
-    const response = await fetch(`${url}/image/sub-merged/c1`, { headers: { origin: url } })
-    expect(response.status).toBe(200)
-    expect(response.headers.get('content-type')).toBe('image/jpeg')
-    expect(upstream).toHaveBeenCalledWith('https://cdn.example.com/a.jpg', expect.objectContaining({ redirect: 'error' }))
-  })
-
-  it('exports and imports subscription lists while skipping duplicates', async () => {
-    const upstream = vi.fn<typeof fetch>(async () => new Response(JSON.stringify(snapshot), { status: 200, headers: { 'content-type': 'application/json' } }))
-    const url = await start(upstream)
-    await fetch(`${url}/subscriptions`, {
-      method: 'POST', headers: { origin: url, 'content-type': 'application/json' },
-      body: JSON.stringify({ label: 'One', url: 'https://example.com/one.json', imageBaseUrl: 'https://img.example.com' }),
-    })
-    const exported = await fetch(`${url}/subscriptions/export`, { headers: { origin: url } })
-    expect(exported.status).toBe(200)
-    const exportBody = await exported.json() as { schemaVersion: number; subscriptions: Array<{ label: string; url: string; imageBaseUrl?: string }> }
-    expect(exportBody.schemaVersion).toBe(1)
-    expect(exportBody.subscriptions).toEqual([{ label: 'One', url: 'https://example.com/one.json', imageBaseUrl: 'https://img.example.com/' }])
-
-    const imported = await fetch(`${url}/subscriptions/import`, {
-      method: 'POST', headers: { origin: url, 'content-type': 'application/json' },
-      body: JSON.stringify({ ...exportBody, subscriptions: [...exportBody.subscriptions, { label: 'Two', url: 'https://example.com/two.json' }] }),
-    })
-    expect(imported.status).toBe(200)
-    const importBody = await imported.json() as { result: { created: Array<{ id: string }>; skipped: Array<{ url: string }>; failed: unknown[] } }
-    expect(importBody.result.created).toHaveLength(1)
-    expect(importBody.result.skipped.map(item => item.url)).toEqual(['https://example.com/one.json'])
-    expect(importBody.result.failed).toHaveLength(0)
-  })
-
-  it('refreshes all subscriptions in one call and reports per-source failures', async () => {
-    let badFails = false
-    const upstream = vi.fn<typeof fetch>(async (input) => {
-      const target = String(input)
-      if (target.endsWith('bad.json') && badFails) return new Response('nope', { status: 500 })
-      return new Response(JSON.stringify(snapshot), { status: 200, headers: { 'content-type': 'application/json' } })
-    })
-    const url = await start(upstream)
-    await fetch(`${url}/subscriptions`, {
-      method: 'POST', headers: { origin: url, 'content-type': 'application/json' },
-      body: JSON.stringify({ label: 'Good', url: 'https://example.com/good.json' }),
-    })
-    await fetch(`${url}/subscriptions`, {
-      method: 'POST', headers: { origin: url, 'content-type': 'application/json' },
-      body: JSON.stringify({ label: 'Bad', url: 'https://example.com/bad.json' }),
-    })
-    badFails = true
-    const refreshed = await fetch(`${url}/subscriptions/refresh-all`, { method: 'POST', headers: { origin: url } })
-    expect(refreshed.status).toBe(200)
-    const body = await refreshed.json() as {
-      results: Array<{ id: string; ok: boolean; error?: string; cases?: number }>
-      subscriptions: Array<{ id: string; status: string }>
-      catalog: { sources: Array<{ id: string }> }
-    }
-    const good = body.results.find(item => item.id === 'sub-good')
-    const bad = body.results.find(item => item.id === 'sub-bad')
-    expect(good).toMatchObject({ ok: true, cases: 2 })
-    expect(bad?.ok).toBe(false)
-    expect(bad?.error).toContain('HTTP 500')
-    expect(body.catalog.sources.map(source => source.id)).toContain('sub-merged')
-    expect(body.subscriptions.find(record => record.id === 'sub-bad')?.status).toBe('error')
-  })
-
-  it('prefetches a subscription source into the disk image cache', async () => {
-    const image = new Uint8Array(128).fill(9)
-    const upstream = vi.fn<typeof fetch>(async (input) => {
-      if (String(input).endsWith('.json')) {
-        return new Response(JSON.stringify(snapshot), { status: 200, headers: { 'content-type': 'application/json' } })
-      }
-      return new Response(image, { status: 200, headers: { 'content-type': 'image/jpeg', 'content-length': '128' } })
-    })
-    const url = await start(upstream)
-    await fetch(`${url}/subscriptions`, {
-      method: 'POST', headers: { origin: url, 'content-type': 'application/json' },
-      body: JSON.stringify({ label: 'Cache', url: 'https://example.com/cache.json', imageBaseUrl: 'https://img.example.com' }),
-    })
-    const prefetched = await fetch(`${url}/subscriptions/sub-cache/prefetch`, { method: 'POST', headers: { origin: url } })
-    expect(prefetched.status).toBe(200)
-    const body = await prefetched.json() as { total: number; cached: number; failed: number }
-    expect(body).toMatchObject({ total: 2, cached: 2, failed: 0 })
-    await drainCacheWrites()
-    const cacheDir = join(tmpHome!, '.dsh', 'cache', 'dsh-image-gen', 'inspiration')
-    const files = readdirSync(cacheDir).filter(name => /^sub-cache_.*\.(jpg|png|webp)$/i.test(name))
-    expect(files).toHaveLength(2)
-  })
-
-  it('drops stale cached images after a subscription refresh', async () => {
-    const image = new Uint8Array(128).fill(5)
-    let body = JSON.stringify(snapshot)
-    const upstream = vi.fn<typeof fetch>(async (input) => {
-      if (String(input).endsWith('.json')) {
-        return new Response(body, { status: 200, headers: { 'content-type': 'application/json' } })
-      }
-      return new Response(image, { status: 200, headers: { 'content-type': 'image/jpeg', 'content-length': '128' } })
-    })
-    const url = await start(upstream)
-    await fetch(`${url}/subscriptions`, {
-      method: 'POST', headers: { origin: url, 'content-type': 'application/json' },
-      body: JSON.stringify({ label: 'Prune', url: 'https://example.com/prune.json', imageBaseUrl: 'https://img.example.com' }),
-    })
-    await fetch(`${url}/subscriptions/sub-prune/prefetch`, { method: 'POST', headers: { origin: url } })
-    await drainCacheWrites()
-    const cacheDir = join(tmpHome!, '.dsh', 'cache', 'dsh-image-gen', 'inspiration')
-    expect(readdirSync(cacheDir).filter(name => name.startsWith('sub-prune_'))).toHaveLength(2)
-
-    // change the snapshot so its version digest differs
-    body = JSON.stringify({ ...snapshot, updatedAt: '2027-02-02T00:00:00Z', cases: [...snapshot.cases, { id: 'c3', title: 'New', image: 'https://cdn.example.com/c.jpg', prompt: 'new prompt', category: 'Art' }] })
-    await fetch(`${url}/subscriptions/sub-prune/refresh`, { method: 'POST', headers: { origin: url } })
-    expect(readdirSync(cacheDir).filter(name => name.startsWith('sub-prune_'))).toHaveLength(0)
-  })
-
-  it('rejects an invalid subscription URL and an empty case list', async () => {
-    const upstream = vi.fn<typeof fetch>(async () => new Response(JSON.stringify({ cases: [] }), { status: 200 }))
-    const url = await start(upstream)
-    const invalidUrl = await fetch(`${url}/subscriptions`, {
-      method: 'POST', headers: { origin: url, 'content-type': 'application/json' },
-      body: JSON.stringify({ label: 'Bad', url: 'ftp://example.com/x.json' }),
-    })
-    expect(invalidUrl.status).toBe(400)
-    const empty = await fetch(`${url}/subscriptions`, {
-      method: 'POST', headers: { origin: url, 'content-type': 'application/json' },
-      body: JSON.stringify({ label: 'Empty', url: 'https://example.com/x.json' }),
-    })
-    expect(empty.status).toBe(400)
-  })
-})
-
-describe('subscription merge', () => {
-  const sourceA = {
-    id: 'sub-a',
-    label: 'Source A',
-    repository: 'https://example.com/a',
-    version: 'v1',
-    updatedAt: '2026-01-01T00:00:00Z',
-    categories: ['Art'],
-    styles: ['Watercolor'],
-    scenes: ['Nature'],
-    cases: [
-      { id: 'c1', title: 'Wash', imageAlt: 'Wash', prompt: 'watercolor wash', category: 'Art', styles: ['Watercolor'], scenes: ['Nature'], featured: true, imagePath: 'https://cdn.example.com/a.jpg' },
-      { id: 'c2', title: 'Ink', imageAlt: 'Ink', prompt: 'ink sketch', category: 'Art', styles: ['Ink'], scenes: [], featured: false, imagePath: 'https://cdn.example.com/b.jpg' },
-    ],
-  }
-
-  const sourceB = {
-    id: 'sub-b',
-    label: 'Source B',
-    repository: 'https://example.com/b',
-    version: 'v2',
-    updatedAt: '2026-01-02T00:00:00Z',
-    categories: ['Design'],
-    styles: ['Poster'],
-    scenes: ['Print'],
-    cases: [
-      { id: 'c3', title: 'Poster', imageAlt: 'Poster', prompt: 'poster design', category: 'Design', styles: ['Poster'], scenes: ['Print'], featured: false, imagePath: 'https://cdn.example.com/c.jpg' },
-      // Duplicate fingerprint of c1 (title + prompt + image), different id/category/styles
-      { id: 'c1-dup', title: 'Wash', imageAlt: 'Wash dup', prompt: 'watercolor wash', category: 'Design', styles: ['Poster'], scenes: ['Print'], featured: false, imagePath: 'https://cdn.example.com/a.jpg' },
-    ],
-  }
-
-  it('merges multiple sources and deduplicates by fingerprint', () => {
-    const merged = mergeSubscriptionSources([sourceA, sourceB])
-    expect(merged).toBeDefined()
-    expect(merged!.id).toBe('sub-merged')
-    expect(merged!.cases.map(item => item.id).sort()).toEqual(['c1', 'c2', 'c3'])
-    expect(merged!.categories.sort()).toEqual(['Art', 'Design'])
-    expect(merged!.styles.sort()).toEqual(['Ink', 'Poster', 'Watercolor'])
-  })
-
-  it('returns undefined for empty input', () => {
-    expect(mergeSubscriptionSources([])).toBeUndefined()
-  })
-
-  it('keeps first occurrence when fingerprint matches across sources', () => {
-    const merged = mergeSubscriptionSources([sourceA, sourceB])!
-    const wash = merged.cases.find(item => item.title === 'Wash')
-    expect(wash?.id).toBe('c1')
-    expect(wash?.category).toBe('Art')
+    const exact = searchInspirationCases(BUNDLED_INSPIRATION_CATALOG, { query: '', category: '单色 · 中性色系' })
+    expect(exact.hits.every(hit => hit.category === '单色 · 中性色系')).toBe(true)
   })
 })
