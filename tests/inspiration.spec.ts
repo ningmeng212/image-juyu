@@ -329,9 +329,9 @@ describe('resolveActiveCatalog cache arbitration', () => {
 
 describe('searchInspirationCases', () => {
   it('matches prompts, categories, and tags across both bundled libraries', () => {
-    const result = searchInspirationCases(BUNDLED_INSPIRATION_CATALOG, { query: '信息图', category: '排版 · 信息图' })
+    const result = searchInspirationCases(BUNDLED_INSPIRATION_CATALOG, { query: '信息图', category: '排版' })
     expect(result.total).toBeGreaterThan(0)
-    for (const hit of result.hits) expect(hit.category).toBe('排版 · 信息图')
+    for (const hit of result.hits) expect(hit.category).toBe('排版')
     const english = searchInspirationCases(BUNDLED_INSPIRATION_CATALOG, { query: 'logo' })
     expect(english.total).toBeGreaterThan(0)
     expect(english.hits.some(hit => hit.sourceId === 'awesome-gpt-image-2')).toBe(true)
@@ -342,8 +342,8 @@ describe('searchInspirationCases', () => {
     expect(handdraw.hits).toHaveLength(3)
     expect(handdraw.total).toBeGreaterThanOrEqual(435)
     expect(searchInspirationCases(BUNDLED_INSPIRATION_CATALOG, { query: '', limit: 99 }).hits.length).toBeLessThanOrEqual(20)
-    const exact = searchInspirationCases(BUNDLED_INSPIRATION_CATALOG, { query: '', category: '单色 · 中性色系' })
-    expect(exact.hits.every(hit => hit.category === '单色 · 中性色系')).toBe(true)
+    const exact = searchInspirationCases(BUNDLED_INSPIRATION_CATALOG, { query: '', category: '单色' })
+    expect(exact.hits.every(hit => hit.category === '单色')).toBe(true)
   })
 })
 

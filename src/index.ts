@@ -1095,7 +1095,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     description: 'Search the bundled inspiration libraries for ready-made image prompts: the handdraw-style cookbook (styles 风格, layouts 排版, theme colors 单色) plus the awesome-gpt-image-2 example set. Use before generate_image whenever the user wants a specific art style, layout template, or theme color, mentions a numbered style like 风格 #123, or asks for reference or example prompts. Each hit carries a full prompt reusable with generate_image; handdraw style prompts contain a 主题 placeholder to replace with the user\'s topic, and may be combined with a layout and a theme-color prompt.',
     parameters: {
       query: { type: 'string', description: 'Keyword matched against titles, prompts, categories, and style/scene tags; Chinese or English. Omit to sample what a library offers.' },
-      category: { type: 'string', description: 'Optional exact category filter, for example "风格 · D 日本作者 / 当代插画体系", "排版 · 信息图", or "单色 · 中性色系".' },
+      category: { type: 'string', description: 'Optional exact category filter, for example "风格", "排版", or "单色".' },
       source: { type: 'string', description: 'Optional single library to search: all, handraw-style, awesome-gpt-image-2, or a user subscription id (sub-...). Omit (or use all) to search every library.' },
       limit: { type: 'integer', description: 'Optional maximum number of hits to return, 1-20 (default 8).' },
     },
