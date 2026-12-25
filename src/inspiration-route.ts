@@ -32,6 +32,7 @@ import {
   listSubscriptions,
   loadSubscriptionSource,
   loadSubscriptionSources,
+  mergeSubscriptionSources,
   refreshAllSubscriptions,
   refreshSubscription,
   removeSubscription,
@@ -69,7 +70,9 @@ export function createInspirationRoute(deps: InspirationRouteDeps = {}) {
   const currentCatalog = async (): Promise<ResolvedInspirationCatalog> => {
     const subscriptions = await loadSubscriptionSources()
     if (subscriptions.length === 0) return activeCatalog
-    return { schemaVersion: 1, sources: [...activeCatalog.sources, ...subscriptions] }
+    const merged = mergeSubscriptionSources(subscriptions)
+    const subscriptionSources = merged === undefined ? subscriptions : [merged]
+    return { schemaVersion: 1, sources: [...activeCatalog.sources, ...subscriptionSources] }
   }
 
   return async function serveInspiration(req: IncomingMessage, res: ServerResponse): Promise<void> {

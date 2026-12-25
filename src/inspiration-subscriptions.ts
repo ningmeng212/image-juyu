@@ -292,6 +292,56 @@ export function parseSubscriptionDocument(
  * A relative path resolves against the optional per-subscription image base
  * URL, then the subscription URL's origin.
  */
+const MAX_MERGED_CASES = 2_000
+
+/** Stable fingerprint of a case: normalized prompt + title + image URL. */
+function caseFingerprint(item: { title: string; prompt: string; imagePath: string }): string {
+  const normalized = `${item.title.trim().toLowerCase()}\n${item.prompt.trim().toLowerCase()}\n${item.imagePath.trim().toLowerCase()}`
+  return createHash('sha256').update(normalized).digest('hex')
+}
+
+/**
+ * Merge all subscription sources into a single virtual source, deduplicating
+ * cases across sources by fingerprint. The first occurrence of a duplicate
+ * prompt/title/image wins; later ones are dropped. Returns undefined when no
+ * sources are provided.
+ */
+export function mergeSubscriptionSources(sources: ResolvedSource[]): ResolvedSource | undefined {
+  if (sources.length === 0) return undefined
+  const seen = new Set<string>()
+  const mergedCases: Array<InspirationCase & { imagePath: string }> = []
+  const categories = new Set<string>()
+  const styles = new Set<string>()
+  const scenes = new Set<string>()
+  for (const source of sources) {
+    for (const item of source.cases) {
+      const fingerprint = caseFingerprint(item)
+      if (seen.has(fingerprint)) continue
+      seen.add(fingerprint)
+      mergedCases.push(item)
+      categories.add(item.category)
+      for (const style of item.styles) styles.add(style)
+      for (const scene of item.scenes) scenes.add(scene)
+      if (mergedCases.length >= MAX_MERGED_CASES) break
+    }
+    if (mergedCases.length >= MAX_MERGED_CASES) break
+  }
+  if (mergedCases.length === 0) return undefined
+  const now = new Date().toISOString()
+  const merged: ResolvedSource = {
+    id: `${SUBSCRIPTION_ID_PREFIX}merged`,
+    label: '整合订阅源',
+    repository: sources.map(item => item.repository).filter(Boolean).join(' ; ') || '',
+    version: createHash('sha256').update(Array.from(seen).join('\n')).digest('hex'),
+    updatedAt: now,
+    categories: Array.from(categories),
+    styles: Array.from(styles),
+    scenes: Array.from(scenes),
+    cases: mergedCases,
+  }
+  return merged
+}
+
 function resolveSubscriptionImagePath(
   value: unknown,
   meta: { url: string; imageBaseUrl?: string | undefined },

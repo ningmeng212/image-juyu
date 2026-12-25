@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { BUNDLED_INSPIRATION_CATALOG, findInspirationCase, parseInspirationSnapshot, publicInspirationCatalog, searchInspirationCases } from '../src/inspiration.js'
 import { createInspirationRoute, drainCacheWrites } from '../src/inspiration-route.js'
-import { drainSubscriptionWrites, parseSubscriptionDocument } from '../src/inspiration-subscriptions.js'
+import { drainSubscriptionWrites, mergeSubscriptionSources, parseSubscriptionDocument } from '../src/inspiration-subscriptions.js'
 import { resolveActiveCatalog } from '../src/client/inspiration-view.js'
 
 describe('inspiration snapshot contract', () => {
@@ -410,20 +410,23 @@ describe('inspiration subscriptions', () => {
       body: JSON.stringify({ label: 'My Library', url: 'https://example.com/prompts.snapshot.json', imageBaseUrl: 'https://img.example.com' }),
     })
     expect(added.status).toBe(200)
-    const addedBody = await added.json() as { subscription: { id: string; cases: number }; catalog: { sources: { id: string }[] } }
+    const addedBody = await added.json() as { subscription: { id: string; cases: number }; catalog: { sources: { id: string; cases: unknown[] }[] } }
     expect(addedBody.subscription.id).toBe('sub-my-library')
     expect(addedBody.subscription.cases).toBe(2)
-    expect(addedBody.catalog.sources.map(source => source.id)).toContain('sub-my-library')
+    // subscriptions are merged into one virtual source
+    expect(addedBody.catalog.sources.map(source => source.id)).toContain('sub-merged')
+    const merged = addedBody.catalog.sources.find(source => source.id === 'sub-merged')
+    expect(merged?.cases).toHaveLength(2)
 
     const listed = await fetch(`${url}/subscriptions`, { headers: { origin: url } })
     expect((await listed.json() as { subscriptions: unknown[] }).subscriptions).toHaveLength(1)
 
     const catalog = await fetch(`${url}/catalog`, { headers: { origin: url } })
     const catalogBody = await catalog.json() as { sources: { id: string; cases: unknown[] }[] }
-    const subscriptionSource = catalogBody.sources.find(source => source.id === 'sub-my-library')
-    expect(subscriptionSource?.cases).toHaveLength(2)
+    const mergedSource = catalogBody.sources.find(source => source.id === 'sub-merged')
+    expect(mergedSource?.cases).toHaveLength(2)
     // public catalog must not leak image paths or resolved image URLs
-    expect(subscriptionSource?.cases[0]).not.toHaveProperty('imagePath')
+    expect(mergedSource?.cases[0]).not.toHaveProperty('imagePath')
 
     body = JSON.stringify({ ...snapshot, cases: [...snapshot.cases, { id: 'c3', title: 'New', image: 'https://cdn.example.com/c.jpg', prompt: 'new prompt', category: 'Art' }] })
     const refreshed = await fetch(`${url}/subscriptions/sub-my-library/refresh`, { method: 'POST', headers: { origin: url } })
@@ -449,7 +452,7 @@ describe('inspiration subscriptions', () => {
       method: 'POST', headers: { origin: url, 'content-type': 'application/json' },
       body: JSON.stringify({ label: 'Img', url: 'https://example.com/prompts.snapshot.json' }),
     })
-    const response = await fetch(`${url}/image/sub-img/c1`, { headers: { origin: url } })
+    const response = await fetch(`${url}/image/sub-merged/c1`, { headers: { origin: url } })
     expect(response.status).toBe(200)
     expect(response.headers.get('content-type')).toBe('image/jpeg')
     expect(upstream).toHaveBeenCalledWith('https://cdn.example.com/a.jpg', expect.objectContaining({ redirect: 'error' }))
@@ -508,7 +511,7 @@ describe('inspiration subscriptions', () => {
     expect(good).toMatchObject({ ok: true, cases: 2 })
     expect(bad?.ok).toBe(false)
     expect(bad?.error).toContain('HTTP 500')
-    expect(body.catalog.sources.map(source => source.id)).toContain('sub-good')
+    expect(body.catalog.sources.map(source => source.id)).toContain('sub-merged')
     expect(body.subscriptions.find(record => record.id === 'sub-bad')?.status).toBe('error')
   })
 
@@ -573,5 +576,58 @@ describe('inspiration subscriptions', () => {
       body: JSON.stringify({ label: 'Empty', url: 'https://example.com/x.json' }),
     })
     expect(empty.status).toBe(400)
+  })
+})
+
+describe('subscription merge', () => {
+  const sourceA = {
+    id: 'sub-a',
+    label: 'Source A',
+    repository: 'https://example.com/a',
+    version: 'v1',
+    updatedAt: '2026-01-01T00:00:00Z',
+    categories: ['Art'],
+    styles: ['Watercolor'],
+    scenes: ['Nature'],
+    cases: [
+      { id: 'c1', title: 'Wash', imageAlt: 'Wash', prompt: 'watercolor wash', category: 'Art', styles: ['Watercolor'], scenes: ['Nature'], featured: true, imagePath: 'https://cdn.example.com/a.jpg' },
+      { id: 'c2', title: 'Ink', imageAlt: 'Ink', prompt: 'ink sketch', category: 'Art', styles: ['Ink'], scenes: [], featured: false, imagePath: 'https://cdn.example.com/b.jpg' },
+    ],
+  }
+
+  const sourceB = {
+    id: 'sub-b',
+    label: 'Source B',
+    repository: 'https://example.com/b',
+    version: 'v2',
+    updatedAt: '2026-01-02T00:00:00Z',
+    categories: ['Design'],
+    styles: ['Poster'],
+    scenes: ['Print'],
+    cases: [
+      { id: 'c3', title: 'Poster', imageAlt: 'Poster', prompt: 'poster design', category: 'Design', styles: ['Poster'], scenes: ['Print'], featured: false, imagePath: 'https://cdn.example.com/c.jpg' },
+      // Duplicate fingerprint of c1 (title + prompt + image), different id/category/styles
+      { id: 'c1-dup', title: 'Wash', imageAlt: 'Wash dup', prompt: 'watercolor wash', category: 'Design', styles: ['Poster'], scenes: ['Print'], featured: false, imagePath: 'https://cdn.example.com/a.jpg' },
+    ],
+  }
+
+  it('merges multiple sources and deduplicates by fingerprint', () => {
+    const merged = mergeSubscriptionSources([sourceA, sourceB])
+    expect(merged).toBeDefined()
+    expect(merged!.id).toBe('sub-merged')
+    expect(merged!.cases.map(item => item.id).sort()).toEqual(['c1', 'c2', 'c3'])
+    expect(merged!.categories.sort()).toEqual(['Art', 'Design'])
+    expect(merged!.styles.sort()).toEqual(['Ink', 'Poster', 'Watercolor'])
+  })
+
+  it('returns undefined for empty input', () => {
+    expect(mergeSubscriptionSources([])).toBeUndefined()
+  })
+
+  it('keeps first occurrence when fingerprint matches across sources', () => {
+    const merged = mergeSubscriptionSources([sourceA, sourceB])!
+    const wash = merged.cases.find(item => item.title === 'Wash')
+    expect(wash?.id).toBe('c1')
+    expect(wash?.category).toBe('Art')
   })
 })
